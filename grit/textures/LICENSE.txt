@@ -1,0 +1,6 @@
+The images in this folder are from the "Surfaces & Imperfections" texture pack
+by Dan Sandner / sandner-art (https://github.com/sandner-art/textures) and are licensed under
+Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0):
+https://creativecommons.org/licenses/by-sa/4.0/
+
+The add-on source code (*.py) is licensed under GPL-3.0-or-later.

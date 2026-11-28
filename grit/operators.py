@@ -1,0 +1,897 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+import math
+import os
+import bpy
+from bpy.props import (BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty)
+from . import materials, geo_groups as gg, shader_groups as sg, bake, seamless, library, weathering, trim, uvtools
+from . import decals, base_materials
+
+
+def _mesh_obj(context):
+    o = context.active_object
+    return o if o and o.type == "MESH" else None
+
+
+def _imperf_items(self, context):
+    return library.enum_items("imperfection")
+
+
+def _orn_items(self, context):
+    return library.enum_items("ornament")
+
+
+class GRIT_OT_apply_hard_surface(bpy.types.Operator):
+    """One click: build a layered hard-surface material (edge wear, panels/engraving, imperfections) on the selection"""
+    bl_idname = "grit.apply_hard_surface"
+    bl_label = "Apply Hard-Surface Material"
+    bl_options = {"REGISTER", "UNDO"}
+
+    preset: EnumProperty(name="Preset", items=materials.preset_items)
+    edge_mode: EnumProperty(name="Edge Source", items=materials.EDGE_MODES, default="DISTANCE")
+    layers: BoolProperty(name="Weathering Layers", default=True, description="Add the preset's weathering/rust/erosion stack")
+    geometry_effects: BoolProperty(name="Geometry Effects", default=True,
+                                   description="Add the preset's Geometry Nodes effects (gravity streaks, erosion)")
+    imperf_scale: FloatProperty(name="Imperfection Scale", default=1.0, min=0.01, max=100.0)
+    all_materials: BoolProperty(name="Apply to All Materials", default=False,
+                                description="Keep every material slot and inject the preset's wear into each one "
+                                            "(per-material wear role: paint / metal / rubber / other)")
+    material_border: BoolProperty(name="Wear Material Borders", default=True,
+                                  description="All Materials: borders between materials count as worn edges")
+
+    @classmethod
+    def poll(cls, context):
+        return _mesh_obj(context) is not None
+
+    def invoke(self, context, event):
+        s = context.scene.grit
+        self.all_materials = s.all_materials
+        self.material_border = s.material_border
+        return self.execute(context)
+
+    def execute(self, context):
+        s = context.scene.grit
+        objs = [o for o in context.selected_objects if o.type == "MESH"] or [context.active_object]
+        for o in objs:
+            materials.apply_hard_surface(o, self.preset, imperf_path=(s.imperfection_map if s.imperfection_map != "NONE" else None),
+                                         edge_mode=self.edge_mode, imperf_scale=self.imperf_scale,
+                                         layers=self.layers, geometry_effects=self.geometry_effects,
+                                         all_materials=self.all_materials, material_border=self.material_border)
+        self.report({"INFO"}, f"Grit: applied '{materials.PRESETS[self.preset]['label']}' to {len(objs)} object(s)")
+        return {"FINISHED"}
+
+
+class GRIT_OT_add_imperfection(bpy.types.Operator):
+    """Add an Imperfection Mixer layer (box-projected map driving roughness, smudges, dust) to the active material"""
+    bl_idname = "grit.add_imperfection"
+    bl_label = "Add Imperfection Layer"
+    bl_options = {"REGISTER", "UNDO"}
+    map: EnumProperty(name="Map", items=_imperf_items)
+    scale: FloatProperty(name="Scale", default=1.0, min=0.001, max=1000.0)
+    rotation: FloatProperty(name="Rotation", default=0.0, subtype="ANGLE")
+    blend: FloatProperty(name="Box Blend", default=0.25, min=0.0, max=1.0)
+    strength: FloatProperty(name="Strength", default=1.0, min=0.0, max=1.0)
+    color_overlay: FloatProperty(name="Color Overlay", default=0.0, min=0.0, max=1.0,
+                                 description="Blend the map's own colours over the base colour")
+    all_materials: BoolProperty(name="All Materials", default=False,
+                                description="Add the layer to every material of the object (shared seed, so the "
+                                            "pattern continues across material borders)")
+
+    @classmethod
+    def poll(cls, context):
+        return _mesh_obj(context) is not None
+
+    def invoke(self, context, event):
+        s = context.scene.grit
+        if s.imperfection_map and s.imperfection_map != "NONE":
+            self.map = s.imperfection_map
+        return self.execute(context)
+
+    def execute(self, context):
+        if self.map == "NONE":
+            self.report({"ERROR"}, "No imperfection maps found (set a folder in the add-on preferences)")
+            return {"CANCELLED"}
+        o = context.active_object
+
+        def one(_i=None, _m=None):
+            materials.add_imperfection_layer(o, self.map, self.scale, self.rotation, self.blend,
+                                             self.strength, self.color_overlay)
+        materials.for_each_material(o, one) if self.all_materials else one()
+        return {"FINISHED"}
+
+
+class GRIT_OT_add_edge_wear(bpy.types.Operator):
+    """Add Edge Wear & Grime (chipped paint over metal + cavity grime) to the active material"""
+    bl_idname = "grit.add_edge_wear"
+    bl_label = "Add Edge Wear & Grime"
+    bl_options = {"REGISTER", "UNDO"}
+    wear: FloatProperty(name="Wear", default=0.5, min=0.0, max=1.0)
+    metal: bpy.props.FloatVectorProperty(name="Metal", subtype="COLOR", size=4, default=(0.72, 0.72, 0.74, 1.0), min=0.0, max=1.0)
+    with_attribute: BoolProperty(name="Add Edge Distance Modifier", default=True,
+                                 description="Add 'Grit Edge Distance' (exact, scale-aware edges; works in EEVEE)")
+    all_materials: BoolProperty(name="All Materials", default=False,
+                                description="Add the layer to every material of the object (shared seed, so the "
+                                            "pattern continues across material borders)")
+    material_border: BoolProperty(name="Wear Material Borders", default=False,
+                                  description="Borders between materials count as worn edges (Edge Distance)")
+
+    @classmethod
+    def poll(cls, context):
+        return _mesh_obj(context) is not None
+
+    def invoke(self, context, event):
+        self.all_materials = context.scene.grit.all_materials
+        self.material_border = context.scene.grit.material_border and self.all_materials
+        return self.execute(context)
+
+    def execute(self, context):
+        o = context.active_object
+        if self.all_materials:
+            materials.for_each_material(o, lambda i, m: materials.add_edge_wear_role(o, tuple(self.metal), self.wear))
+        else:
+            materials.add_edge_wear(o, metal=tuple(self.metal), wear=self.wear, use_attribute=False)
+        if self.with_attribute or self.material_border:
+            materials.add_edge_distance_modifier(o, **{"Material Border Weight": 1.0 if self.material_border else 0.0})
+        return {"FINISHED"}
+
+
+class GRIT_OT_add_panels(bpy.types.Operator):
+    """Add shader-only sci-fi panel lines, rivets and vents (bump) to the active material"""
+    bl_idname = "grit.add_panels"
+    bl_label = "Add Sci-Fi Panels"
+    bl_options = {"REGISTER", "UNDO"}
+    scale: FloatProperty(name="Scale", default=2.0, min=0.01, max=1000.0)
+    vents: FloatProperty(name="Vents", default=0.25, min=0.0, max=1.0)
+    rivets: FloatProperty(name="Rivets", default=1.0, min=0.0, max=1.0)
+
+    @classmethod
+    def poll(cls, context):
+        return _mesh_obj(context) is not None
+
+    def execute(self, context):
+        materials.add_scifi_panels(context.active_object, self.scale, self.vents, self.rivets)
+        return {"FINISHED"}
+
+
+class GRIT_OT_add_engraving(bpy.types.Operator):
+    """Add a Fantasy Engrave layer (engraved/embossed pattern with metal inlay) to the active material"""
+    bl_idname = "grit.add_engraving"
+    bl_label = "Add Fantasy Engraving"
+    bl_options = {"REGISTER", "UNDO"}
+    pattern: EnumProperty(name="Pattern", items=_orn_items)
+    scale: FloatProperty(name="Scale", default=1.0, min=0.001, max=1000.0)
+    emboss: BoolProperty(name="Emboss", default=False)
+    depth: FloatProperty(name="Depth", default=0.6, min=0.0, max=5.0)
+    inlay: FloatProperty(name="Inlay", default=0.85, min=0.0, max=1.0)
+
+    @classmethod
+    def poll(cls, context):
+        return _mesh_obj(context) is not None
+
+    def execute(self, context):
+        if self.pattern == "NONE":
+            self.report({"ERROR"}, "No ornament masks found")
+            return {"CANCELLED"}
+        materials.add_engraving(context.active_object, self.pattern, self.scale, self.emboss, self.depth, self.inlay)
+        return {"FINISHED"}
+
+
+class GRIT_OT_add_edge_attribute(bpy.types.Operator):
+    """Legacy v0.1: per-vertex grit_edge / grit_cavity mask (needs subdivision). Prefer Add Edge Distance"""
+    bl_idname = "grit.add_edge_attribute"
+    bl_label = "Add Legacy Edge Mask (v0.1)"
+    bl_options = {"REGISTER", "UNDO"}
+    subdivide: IntProperty(name="Subdivide", default=-1, min=-1, max=6, description="-1 = automatic from face count")
+
+    @classmethod
+    def poll(cls, context):
+        return _mesh_obj(context) is not None
+
+    def execute(self, context):
+        materials.add_edge_attribute_modifier(context.active_object, self.subdivide)
+        return {"FINISHED"}
+
+
+class GRIT_OT_add_greebles(bpy.types.Operator):
+    """Add the Grit Greebles Geometry Nodes modifier (inset/extruded panels + scattered kitbash parts)"""
+    bl_idname = "grit.add_greebles"
+    bl_label = "Add Greebles Modifier"
+    bl_options = {"REGISTER", "UNDO"}
+    seed: IntProperty(name="Seed", default=0)
+    density: FloatProperty(name="Scatter Density", default=40.0, min=0.0)
+    subdivisions: IntProperty(name="Panel Subdivisions", default=2, min=0, max=6)
+
+    @classmethod
+    def poll(cls, context):
+        return _mesh_obj(context) is not None
+
+    def execute(self, context):
+        o = context.active_object
+        mod = gg.add_modifier(o, gg.greebles(), "Grit Greebles")
+        gg.set_modifier_input(mod, "Seed", self.seed)
+        gg.set_modifier_input(mod, "Scatter Density", self.density)
+        gg.set_modifier_input(mod, "Panel Subdivisions", self.subdivisions)
+        coll = context.scene.grit.greeble_collection
+        if coll:
+            gg.set_modifier_input(mod, "Use Collection", True)
+            gg.set_modifier_input(mod, "Collection", coll)
+        # edge data / streak modifiers after the greebles so greebles get edge wear too
+        materials.order_modifiers(o)
+        return {"FINISHED"}
+
+
+class GRIT_OT_bake_pbr(bpy.types.Operator):
+    """Bake the active object's material to PBR maps (Cycles) and pack an ORM texture"""
+    bl_idname = "grit.bake_pbr"
+    bl_label = "Bake PBR Maps"
+    bl_options = {"REGISTER"}
+
+    @classmethod
+    def poll(cls, context):
+        o = context.active_object
+        return o is not None and o.type in {"MESH", "CURVE"}
+
+    def execute(self, context):
+        s = context.scene.grit
+        maps = [m for m in bake.MAPS + bake.OPTIONAL_MAPS if getattr(s, "bake_" + m, False)]
+        if not maps:
+            self.report({"ERROR"}, "No maps selected")
+            return {"CANCELLED"}
+        if s.bake_output.startswith("//") and not bpy.data.filepath:
+            self.report({"ERROR"}, "Save the .blend first or choose an absolute output folder")
+            return {"CANCELLED"}
+        msgs = []
+
+        def note(m):
+            print("[grit]", m)
+            msgs.append(m)
+        # the UV name is a scene setting (Game UV sets it to 'UVGame'), but layers belong to objects: an object
+        # without that layer bakes into its active render UV instead of failing
+        uv_pick = s.bake_uv_map or None
+        if uv_pick:
+            ev = context.active_object.evaluated_get(context.evaluated_depsgraph_get()).data
+            layers = getattr(ev, "uv_layers", None)
+            if layers is not None and uv_pick not in layers:
+                note(f"Grit: warning: '{context.active_object.name}' has no UV map '{uv_pick}'; using its "
+                     "active render UV map")
+                uv_pick = None
+        try:
+            res = bake.bake_pbr(context.active_object, s.bake_output, int(s.bake_resolution), s.bake_samples,
+                                s.bake_margin, maps, s.bake_pack_orm, s.bake_directx_normal,
+                                report=note,
+                                uv_map=uv_pick, trim_safe_margin=s.bake_trim_safe_margin,
+                                uv_mode=s.bake_uv_mode, fill_gaps=s.bake_fill_gaps,
+                                engine=s.bake_engine, game_asset=s.bake_game_asset)
+        except RuntimeError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        if s.bake_make_material and not s.bake_game_asset:
+            bake.build_baked_material(context.active_object, res)
+        d = res.get("texel_density")
+        dens = ""
+        if d:
+            want = uvtools.resolution_for_density(d, int(s.bake_resolution), s.texel_target)
+            dens = f", {d:.0f} px/m"
+            if want and want != int(s.bake_resolution):
+                dens += f" ({want} px gives {s.texel_target:.0f} px/m)"
+        for m in msgs:   # things the user has to know about, not just the console
+            if "warning" in m.lower() or "_bake_mesh" in m or "-> baking into" in m:
+                self.report({"WARNING"}, m.replace("Grit: warning: ", "Grit: "))
+        n = sum(1 for v in res.values() if isinstance(v, str) and v.endswith(".png"))
+        self.report({"INFO"}, f"Grit: baked {n} maps (UV '{res['uv_map']}'{dens}, margin {res['margin']}px, "
+                              f"{res['margin_reason']}{', gaps filled' if res.get('gap_fill') else ''}) to "
+                              f"{bpy.path.abspath(s.bake_output)}"
+                              + (f"; game-ready copy '{res['game_asset']}'" if res.get("game_asset") else ""))
+        return {"FINISHED"}
+
+
+class GRIT_OT_make_seamless(bpy.types.Operator):
+    """Make an image tileable (offset + crossfade of the border band). Creates '<name>_seamless' (packed)"""
+    bl_idname = "grit.make_seamless"
+    bl_label = "Make Seamless"
+    bl_options = {"REGISTER", "UNDO"}
+    image_name: StringProperty(name="Image", description="Image datablock name (empty = from panel / editor)")
+    blend: FloatProperty(name="Blend Width", default=0.15, min=0.01, max=1.0)
+    replace_in_nodes: BoolProperty(name="Use in Material", default=True,
+                                   description="Swap the result into the active Image Texture node")
+
+    def _image(self, context):
+        if self.image_name:
+            return bpy.data.images.get(self.image_name)
+        sp = context.space_data
+        if sp and sp.type == "IMAGE_EDITOR" and sp.image:
+            return sp.image
+        if sp and sp.type == "NODE_EDITOR" and sp.edit_tree:
+            n = sp.edit_tree.nodes.active
+            if n and n.bl_idname == "ShaderNodeTexImage" and n.image:
+                return n.image
+        return context.scene.grit.seamless_image
+
+    def execute(self, context):
+        img = self._image(context)
+        if img is None:
+            self.report({"ERROR"}, "No image: pick one in the Image Tools panel")
+            return {"CANCELLED"}
+        try:
+            res, before, after = seamless.make_seamless_image(img, self.blend)
+        except RuntimeError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        if self.replace_in_nodes:
+            sp = context.space_data
+            if sp and sp.type == "NODE_EDITOR" and sp.edit_tree:
+                n = sp.edit_tree.nodes.active
+                if n and n.bl_idname == "ShaderNodeTexImage" and n.image == img:
+                    n.image = res
+            if sp and sp.type == "IMAGE_EDITOR":
+                sp.image = res
+        context.scene.grit.seamless_image = res
+        self.report({"INFO"}, f"{res.name}: seam ratio H {before[0]:.2f}->{after[0]:.2f}, V {before[1]:.2f}->{after[1]:.2f}")
+        return {"FINISHED"}
+
+
+class GRIT_OT_rebuild_groups(bpy.types.Operator):
+    """(Re)create all Grit node groups in this file"""
+    bl_idname = "grit.rebuild_groups"
+    bl_label = "Create / Update Node Groups"
+    bl_options = {"REGISTER", "UNDO"}
+    mark_assets: BoolProperty(name="Mark as Assets", default=False)
+
+    def execute(self, context):
+        groups = sg.build_all() + gg.build_all()
+        if self.mark_assets:
+            for g in groups:
+                if g.name not in (sg.NG_PANEL_2D, gg.NG_EDGE_ATTR):
+                    g.asset_mark()
+        self.report({"INFO"}, f"Grit: {len(groups)} node groups ready")
+        return {"FINISHED"}
+
+
+# ---------------------------------------------------------------------------------------------
+# v0.2
+# ---------------------------------------------------------------------------------------------
+
+class GRIT_OT_add_weathering(bpy.types.Operator):
+    """Stack a weathering / rust / erosion / grime layer on the active material (shared Mask/Amount interface)"""
+    bl_idname = "grit.add_weathering"
+    bl_label = "Add Weathering Layer"
+    bl_options = {"REGISTER", "UNDO"}
+    kind: EnumProperty(name="Layer", items=weathering.kind_items)
+    amount: FloatProperty(name="Amount", default=0.5, min=0.0, max=1.0)
+    scale: FloatProperty(name="Scale", default=1.0, min=0.001, max=1000.0)
+    seed: FloatProperty(name="Seed", default=0.0, min=0.0, max=1000.0)
+    add_geometry: BoolProperty(name="Add Needed Modifiers", default=True,
+                               description="Add Edge Distance (and Gravity Streaks for streak-based layers) if missing")
+    all_materials: BoolProperty(name="All Materials", default=False,
+                                description="Add the layer to every material of the object (shared seed, so the "
+                                            "pattern continues across material borders)")
+
+    @classmethod
+    def poll(cls, context):
+        return _mesh_obj(context) is not None
+
+    def invoke(self, context, event):
+        self.kind = context.scene.grit.weather_kind
+        self.all_materials = context.scene.grit.all_materials
+        return self.execute(context)
+
+    def execute(self, context):
+        o = context.active_object
+        if self.all_materials:
+            materials.for_each_material(o, lambda i, m: materials.add_weathering(o, self.kind, amount=self.amount,
+                                                                                 scale=self.scale, seed=self.seed))
+        else:
+            materials.add_weathering(o, self.kind, amount=self.amount, scale=self.scale, seed=self.seed)
+        if self.add_geometry:
+            materials.ensure_edge_sources(o, streaks=self.kind in ("gravity_grime", "rust_streak", "oil_leak",
+                                                                    "water_runnels"))
+        return {"FINISHED"}
+
+
+class _GeoOp:
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return _mesh_obj(context) is not None
+
+
+class GRIT_OT_add_edge_distance(_GeoOp, bpy.types.Operator):
+    """Add 'Grit Edge Distance': exact per-corner edge/cavity distances (grit_edge_d, grit_cav_d, grit_face_size,
+    grit_protrusion) with per-edge-type weights. Default edge source for Edge Wear and the weathering layers"""
+    bl_idname = "grit.add_edge_distance"
+    bl_label = "Add Edge Distance"
+
+    def execute(self, context):
+        materials.add_edge_distance_modifier(context.active_object)
+        return {"FINISHED"}
+
+
+class GRIT_OT_add_streaks(_GeoOp, bpy.types.Operator):
+    """Add 'Grit Gravity Streaks': anisotropic streaks below ledges/edges (grit_streak, pdl_src_dist)"""
+    bl_idname = "grit.add_streaks"
+    bl_label = "Add Gravity Streaks"
+    subdivide: IntProperty(name="Subdivide", default=-1, min=-1, max=4, description="-1 = automatic")
+
+    def execute(self, context):
+        materials.add_streak_modifier(context.active_object, self.subdivide)
+        return {"FINISHED"}
+
+
+class GRIT_OT_add_erode(_GeoOp, bpy.types.Operator):
+    """Add 'Grit Erode Edges': geometric chipping/rounding of sharp edges (hero props; heavy)"""
+    bl_idname = "grit.add_erode"
+    bl_label = "Add Erode Edges"
+    subdivide: IntProperty(name="Subdivide", default=-1, min=-1, max=7, description="-1 = automatic")
+
+    def execute(self, context):
+        materials.add_erode_modifier(context.active_object, self.subdivide)
+        return {"FINISHED"}
+
+
+class GRIT_OT_add_panel_cells(_GeoOp, bpy.types.Operator):
+    """Add 'Grit Panel Cells': UV-conforming panel cells (pdl_panel_id, pdl_panel_uv, grit_seam_d); add the
+    'Panel Cells' weathering layer to shade them"""
+    bl_idname = "grit.add_panel_cells"
+    bl_label = "Add Panel Cells"
+    shade: BoolProperty(name="Add Panel Cells Layer", default=True)
+
+    def execute(self, context):
+        o = context.active_object
+        if not o.data.uv_layers:
+            self.report({"WARNING"}, "Panel Cells follow the UV map; this mesh has none")
+        materials.add_panel_cells_modifier(o)
+        if self.shade:
+            materials.add_weathering(o, "panel_cells", amount=0.8)
+        return {"FINISHED"}
+
+
+_TRIM_ITEMS = [(k, v, v) for k, v in trim.KINDS.items()]
+
+
+def _trim_items(self, context):
+    return _TRIM_ITEMS
+
+
+class GRIT_OT_add_trim_material(bpy.types.Operator):
+    """Generate a pipe/cable trim sheet material (packed images, samples the 'UVMap' layer) and assign it"""
+    bl_idname = "grit.add_trim_material"
+    bl_label = "Add Trim Material"
+    bl_options = {"REGISTER", "UNDO"}
+    kind: EnumProperty(name="Trim", items=_trim_items)
+    resolution: EnumProperty(name="Height", default="512", items=[(str(r), f"{2 * r} x {r}", "") for r in (256, 512, 1024, 2048)])
+
+    def invoke(self, context, event):
+        self.kind = context.scene.grit.trim_kind
+        return self.execute(context)
+
+    def execute(self, context):
+        mat = trim.trim_material(self.kind, int(self.resolution))
+        o = context.active_object
+        if o and o.type == "MESH":
+            if o.material_slots:
+                o.material_slots[o.active_material_index].material = mat
+            else:
+                o.data.materials.append(mat)
+        self.report({"INFO"}, f"Grit: {mat.name}")
+        return {"FINISHED"}
+
+
+class GRIT_OT_export_trim(bpy.types.Operator):
+    """Export a trim sheet as game-ready PNGs: albedo, normal (GL + DX), 16-bit height, roughness, metallic, AO,
+    ID, packed ORM, plus a json with the row layout and the safe bake margin"""
+    bl_idname = "grit.export_trim"
+    bl_label = "Export Trim Sheet"
+    bl_options = {"REGISTER"}
+    kind: EnumProperty(name="Trim", items=_trim_items)
+    resolution: EnumProperty(name="Height", default="1024", items=[(str(r), f"{2 * r} x {r}", "") for r in (256, 512, 1024, 2048)])
+
+    def invoke(self, context, event):
+        s = context.scene.grit
+        self.kind = s.trim_kind
+        self.resolution = s.trim_resolution
+        return self.execute(context)
+
+    def execute(self, context):
+        s = context.scene.grit
+        if s.trim_output.startswith("//") and not bpy.data.filepath:
+            self.report({"ERROR"}, "Save the .blend first or choose an absolute output folder")
+            return {"CANCELLED"}
+        paths = trim.export_trim(self.kind, s.trim_output, int(self.resolution))
+        self.report({"INFO"}, f"Grit: trim sheet ({len(paths) - 1} maps) -> {bpy.path.abspath(s.trim_output)}")
+        return {"FINISHED"}
+
+
+class GRIT_OT_add_pipe_run(bpy.types.Operator):
+    """Pipe/cable bundle along the active curve (or mesh edges), snapped onto the other selected mesh, with clamps;
+    UVs go into the trim sheet's wrap row ('UVMap') plus a unique bake layout ('UVUnique')"""
+    bl_idname = "grit.add_pipe_run"
+    bl_label = "Add Pipe Run"
+    bl_options = {"REGISTER", "UNDO"}
+    pipe_trim: EnumProperty(name="Pipe Trim", items=_trim_items)
+    clamp_trim: EnumProperty(name="Clamp Trim", items=_trim_items, default=1)
+    count: IntProperty(name="Count", default=3, min=1, max=16)
+    radius: FloatProperty(name="Radius", default=0.04, min=0.0001, subtype="DISTANCE")
+    clamp_spacing: FloatProperty(name="Clamp Spacing", default=0.4, min=0.0, subtype="DISTANCE")
+
+    @classmethod
+    def poll(cls, context):
+        o = context.active_object
+        return o is not None and o.type in {"CURVE", "MESH"}
+
+    def invoke(self, context, event):
+        self.pipe_trim = context.scene.grit.trim_kind
+        return self.execute(context)
+
+    def execute(self, context):
+        guide = context.active_object
+        surface = next((o for o in context.selected_objects if o is not guide and o.type == "MESH"), None)
+        me = bpy.data.meshes.new("Grit Pipe Run")
+        obj = bpy.data.objects.new("Grit Pipe Run", me)
+        context.collection.objects.link(obj)
+        pmat = trim.trim_material(self.pipe_trim, 512)
+        cmat = pmat if self.clamp_trim == self.pipe_trim else trim.trim_material(self.clamp_trim, 512)
+        me.materials.append(pmat)
+        if cmat is not pmat:
+            me.materials.append(cmat)
+        mod = gg.add_modifier(obj, gg.pipe_run(), "Grit Pipe Run")
+        for k, v in (("Guide", guide), ("Surface", surface), ("Count", self.count), ("Radius", self.radius),
+                     ("Clamp Spacing", self.clamp_spacing), ("Pipe Material", pmat), ("Clamp Material", cmat)):
+            gg.set_modifier_input(mod, k, v)
+        obj["grit_trim_gutter"] = trim.GUTTER
+        for o in context.selected_objects:
+            o.select_set(False)
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+        self.report({"INFO"}, "Grit: Pipe Run" + (f" on '{surface.name}'" if surface else " (no surface selected)"))
+        return {"FINISHED"}
+
+
+class GRIT_OT_game_uv(bpy.types.Operator):
+    """Write a game-ready UV layout into a new 'UVGame' layer (existing UV layers are not changed): Smart UV Project,
+relax curved charts with a real unwrap, average texel density, pack with rotation"""
+    bl_idname = "grit.game_uv"
+    bl_label = "Game UV"
+    bl_options = {"REGISTER", "UNDO"}
+
+    angle_limit: bpy.props.FloatProperty(name="Angle Limit", default=66.0, min=1.0, max=89.0,
+                                         description="Smart UV Project chart angle (degrees)")
+    relax_above: bpy.props.FloatProperty(name="Relax Above", default=1.0, min=0.0, max=30.0,
+                                         description="Charts with more angle distortion (deg) get a real unwrap; 0 = off")
+    set_render: bpy.props.BoolProperty(name="Make Active Render UV", default=False)
+
+    @classmethod
+    def poll(cls, context):
+        o = context.active_object
+        return o is not None and o.type == "MESH"
+
+    def execute(self, context):
+        o = context.active_object
+        s = context.scene.grit
+        try:
+            q = uvtools.game_unwrap(o, uvtools.GAME_UV, int(s.bake_resolution), s.uv_margin_px, self.angle_limit,
+                                    self.relax_above)
+        except RuntimeError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        if self.set_render:
+            for l in o.data.uv_layers:
+                l.active_render = (l.name == uvtools.GAME_UV)
+        s.bake_uv_map = uvtools.GAME_UV
+        self.report({"INFO"}, f"Grit: '{uvtools.GAME_UV}' written ({uvtools.describe(q)}, coverage "
+                              f"{round(100 * q['uv_area'])}%, smallest gap {q['min_gap_px']} px, "
+                              f"{q['relaxed_faces']} faces relaxed)")
+        return {"FINISHED"}
+
+
+class GRIT_OT_check_uvs(bpy.types.Operator):
+    """Report collapsed, overlapping and stretched UVs of every UV layer of the active object (evaluated mesh)"""
+    bl_idname = "grit.check_uvs"
+    bl_label = "Check UVs"
+    bl_options = {"REGISTER"}
+
+    @classmethod
+    def poll(cls, context):
+        o = context.active_object
+        return o is not None and o.type == "MESH"
+
+    def execute(self, context):
+        o = context.active_object
+        me = o.evaluated_get(context.evaluated_depsgraph_get()).data
+        if not me.uv_layers:
+            self.report({"WARNING"}, "Grit: no UV layers (the bake would create 'UVGame')")
+            return {"FINISHED"}
+        s = context.scene.grit
+        res = int(s.bake_resolution)
+        for l in me.uv_layers:
+            q = uvtools.uv_quality(me, l.name)
+            d = uvtools.texel_density(me, l.name, res, o.matrix_world, context.scene.unit_settings.scale_length)
+            dens = ""
+            if d:
+                want = uvtools.resolution_for_density(d, res, s.texel_target)
+                dens = f"; {d:.0f} px/m at {res} px"
+                if want and want != res:
+                    dens += f" ({want} px gives {s.texel_target:.0f} px/m)"
+            self.report({"WARNING"} if uvtools.needs_unwrap(q) else {"INFO"},
+                        f"UV '{l.name}': {uvtools.describe(q)}{dens}")
+        return {"FINISHED"}
+
+
+# ---------------------------------------------------------------------------------------------
+# v0.3: base materials, wear roles, decals
+# ---------------------------------------------------------------------------------------------
+
+class GRIT_OT_apply_base_material(bpy.types.Operator):
+    """Assign a procedural PBR base material (object space, no UVs needed), optionally with a hard-surface wear stack"""
+    bl_idname = "grit.apply_base_material"
+    bl_label = "Apply Base Material"
+    bl_options = {"REGISTER", "UNDO"}
+    base: EnumProperty(name="Base", items=base_materials.base_items)
+    scale: FloatProperty(name="Pattern Scale", default=1.0, min=0.01, max=100.0)
+    slot: EnumProperty(name="Slots", default="ACTIVE", items=[("ACTIVE", "Active Slot", ""), ("ALL", "All Slots", "")])
+    wear_preset: EnumProperty(name="Wear", items=materials.wear_preset_items)
+    material_border: BoolProperty(name="Wear Material Borders", default=True)
+
+    @classmethod
+    def poll(cls, context):
+        return _mesh_obj(context) is not None
+
+    def invoke(self, context, event):
+        s = context.scene.grit
+        self.base = s.base_material
+        self.wear_preset = s.base_wear_preset
+        return self.execute(context)
+
+    def execute(self, context):
+        objs = [o for o in context.selected_objects if o.type == "MESH"] or [context.active_object]
+        for o in objs:
+            base_materials.apply_base_material(o, self.base, self.scale, self.slot, self.wear_preset,
+                                               self.material_border)
+        self.report({"INFO"}, f"Grit: base '{base_materials.BASES[self.base][0]}' on {len(objs)} object(s)")
+        return {"FINISHED"}
+
+
+class GRIT_OT_guess_wear_roles(bpy.types.Operator):
+    """Reset every material of the active object to the guessed wear role and report the result"""
+    bl_idname = "grit.guess_wear_roles"
+    bl_label = "Guess Wear Roles"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return _mesh_obj(context) is not None
+
+    def execute(self, context):
+        out = []
+        for _i, m in materials.material_slots_unique(context.active_object):
+            m.grit_wear_role = "AUTO"
+            out.append(f"{m.name}: {materials.guess_wear_role(m).title()}")
+        self.report({"INFO"}, "; ".join(out) or "No materials")
+        return {"FINISHED"}
+
+
+class _DecalProps:
+    source: EnumProperty(name="Source", default="ATLAS", items=[
+        ("ATLAS", "Atlas", "A cell of the bundled sample atlas (or another atlas json)"),
+        ("IMAGE", "Images", "Your own colour (+alpha) / normal / height / roughness images")])
+    cell: EnumProperty(name="Decal", items=decals.cell_items)
+    atlas: StringProperty(name="Atlas JSON", subtype="FILE_PATH", default="",
+                          description="Other atlas description (empty = bundled sample atlas)")
+    color_image: StringProperty(name="Color + Alpha", subtype="FILE_PATH")
+    normal_image: StringProperty(name="Normal (OpenGL)", subtype="FILE_PATH")
+    height_image: StringProperty(name="Height", subtype="FILE_PATH")
+    roughness_image: StringProperty(name="Roughness", subtype="FILE_PATH")
+    rect: bpy.props.FloatVectorProperty(name="UV Rect", size=4, default=(0.0, 0.0, 1.0, 1.0), min=0.0, max=1.0,
+                                        description="Images: u0 v0 u1 v1 of the region to use")
+    size: FloatProperty(name="Size", default=0.4, min=0.0001, max=1000.0, subtype="DISTANCE")
+    depth: FloatProperty(name="Depth", default=0.0, min=0.0, max=1000.0, subtype="DISTANCE",
+                         description="Reach above and below the surface. 0 = automatic (size / 4, shortened to "
+                                     "stop before an inner wall)")
+    rotation: FloatProperty(name="Rotation", default=0.0, subtype="ANGLE")
+    opacity: FloatProperty(name="Opacity", default=1.0, min=0.0, max=1.0)
+    wear_through: FloatProperty(name="Wear Through", default=0.0, min=0.0, max=1.0,
+                                description="0: decal stays pristine on top of the wear; 1: edge-wear chips cut it")
+    normal_strength: FloatProperty(name="Normal Strength", default=1.0, min=0.0, max=4.0)
+    height_strength: FloatProperty(name="Height Strength", default=1.0, min=0.0, max=10.0)
+    material_scope: EnumProperty(name="Materials", default="ALL", items=[
+        ("ALL", "All Materials", "Project onto every material of the object"), ("ACTIVE", "Active Material", "")])
+
+    def _from_scene(self, context):
+        s = context.scene.grit
+        self.cell = s.decal_cell
+        self.size = s.decal_size
+        self.depth = s.decal_depth
+        self.wear_through = s.decal_wear_through
+
+    def _kwargs(self):
+        kw = dict(size=self.size, rotation=self.rotation, depth=(self.depth or None),
+                  materials=self.material_scope, opacity=self.opacity,
+                  wear_through=self.wear_through, normal_strength=self.normal_strength,
+                  height_strength=self.height_strength)
+        if self.source == "IMAGE":
+            kw["images"] = {"color": self.color_image, "normal": self.normal_image or None,
+                            "height": self.height_image or None, "roughness": self.roughness_image or None}
+            kw["rect"] = tuple(self.rect)
+        else:
+            kw["cell"] = self.cell
+            if self.atlas:
+                kw["atlas"] = bpy.path.abspath(self.atlas)
+        return kw
+
+
+class GRIT_OT_add_decal(_DecalProps, bpy.types.Operator):
+    """Project a decal (colour, alpha, roughness, normal, height) onto the active object at the 3D cursor, the
+    selected faces or its top; the decal is an Empty you can move, rotate and scale afterwards"""
+    bl_idname = "grit.add_decal"
+    bl_label = "Add Decal"
+    bl_options = {"REGISTER", "UNDO"}
+    where: EnumProperty(name="Place At", default="CURSOR", items=[
+        ("CURSOR", "3D Cursor", "Closest surface point to the 3D cursor"),
+        ("SELECTION", "Selected Faces", "Centre / normal of the selected faces"),
+        ("CENTER", "Top Center", "Top of the object's bounding box")])
+
+    @classmethod
+    def poll(cls, context):
+        return _mesh_obj(context) is not None
+
+    def invoke(self, context, event):
+        self._from_scene(context)
+        self.where = context.scene.grit.decal_where
+        return self.execute(context)
+
+    def execute(self, context):
+        if self.source == "IMAGE" and not self.color_image:
+            self.report({"ERROR"}, "Pick a colour image")
+            return {"CANCELLED"}
+        o = context.active_object
+        emp = decals.place_at(o, self.where, **self._kwargs())
+        self.report({"INFO"}, f"Grit: decal '{emp.name}' on {o.name}")
+        return {"FINISHED"}
+
+
+class GRIT_OT_place_decal(_DecalProps, bpy.types.Operator):
+    """Click to place a decal: move over the surface, Wheel scales, Ctrl+Wheel rotates, LMB / Enter places,
+    Shift+LMB places and starts another one, Esc / RMB cancels"""
+    bl_idname = "grit.place_decal"
+    bl_label = "Place Decal (Interactive)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return _mesh_obj(context) is not None and context.area is not None and context.area.type == "VIEW_3D"
+
+    def _new(self, context):
+        kw = self._kwargs()
+        kw["size"], kw["rotation"] = self.size, self.rotation
+        self.emp = decals.place_at(self.target, "CENTER", **kw)
+        self.aspect = self.emp.scale[0] / max(self.emp.scale[1], 1e-9)
+        self.hit = None
+
+    def _update(self):
+        if self.hit is None:
+            return
+        loc, nrm = self.hit
+        depth = self.depth or decals.fit_depth(self.target, loc, nrm, self.size * 0.25)
+        self.emp.matrix_world = decals.decal_matrix(loc, nrm, self.size, self.rotation, self.aspect, depth)
+
+    def _raycast(self, context, event):
+        from bpy_extras import view3d_utils
+        region, rv3d = context.region, context.region_data
+        co = (event.mouse_region_x, event.mouse_region_y)
+        origin = view3d_utils.region_2d_to_origin_3d(region, rv3d, co)
+        direction = view3d_utils.region_2d_to_vector_3d(region, rv3d, co)
+        ev = self.target.evaluated_get(context.evaluated_depsgraph_get())
+        mi = self.target.matrix_world.inverted()
+        ok, loc, nrm, _i = ev.ray_cast(mi @ origin, (mi.to_3x3() @ direction).normalized())
+        if ok:
+            mw = self.target.matrix_world
+            self.hit = (mw @ loc, (mw.to_3x3().inverted().transposed() @ nrm).normalized())
+
+    def invoke(self, context, event):
+        if context.area is None or context.area.type != "VIEW_3D":
+            self.report({"ERROR"}, "Run from a 3D Viewport (use Add Decal for scripts / background)")
+            return {"CANCELLED"}
+        self._from_scene(context)
+        self.target = context.active_object
+        self._new(context)
+        self._raycast(context, event)
+        self._update()
+        context.window_manager.modal_handler_add(self)
+        self._header(context)
+        return {"RUNNING_MODAL"}
+
+    def _header(self, context):
+        context.area.header_text_set(f"Decal: size {self.size:.3f}  rot {math.degrees(self.rotation):.0f}°  |  "
+                                     "LMB place, Shift+LMB place + next, Wheel scale, Ctrl+Wheel rotate, Esc/RMB cancel")
+
+    def modal(self, context, event):
+        if event.type in {"MIDDLEMOUSE", "TRACKPADPAN", "TRACKPADZOOM", "NUMPAD_1", "NUMPAD_3", "NUMPAD_7",
+                          "NUMPAD_5", "NUMPAD_PERIOD"}:
+            return {"PASS_THROUGH"}
+        if event.type == "MOUSEMOVE":
+            self._raycast(context, event)
+            self._update()
+        elif event.type in {"WHEELUPMOUSE", "WHEELDOWNMOUSE"}:
+            up = event.type == "WHEELUPMOUSE"
+            if event.ctrl:
+                self.rotation += math.radians(15.0 if up else -15.0)
+            else:
+                self.size *= 1.1 if up else 1 / 1.1
+            self._update()
+            self._header(context)
+        elif event.type in {"LEFTMOUSE", "RET", "NUMPAD_ENTER"} and event.value == "PRESS":
+            if self.hit is None:
+                return {"RUNNING_MODAL"}
+            context.scene.grit.decal_size = self.size
+            if event.shift and event.type == "LEFTMOUSE":
+                self._new(context)
+                self._raycast(context, event)
+                self._update()
+                return {"RUNNING_MODAL"}
+            context.area.header_text_set(None)
+            return {"FINISHED"}
+        elif event.type in {"RIGHTMOUSE", "ESC"} and event.value == "PRESS":
+            decals.remove_decal(self.emp)
+            context.area.header_text_set(None)
+            return {"CANCELLED"}
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):   # redo / scripted call: same as Add Decal at the 3D cursor
+        emp = decals.place_at(context.active_object, "CURSOR", **self._kwargs())
+        return {"FINISHED"} if emp else {"CANCELLED"}
+
+
+class GRIT_OT_remove_decal(bpy.types.Operator):
+    """Remove the active decal Empty (or, with a mesh active, all of its Grit decals) and restore the materials"""
+    bl_idname = "grit.remove_decal"
+    bl_label = "Remove Decal"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        o = context.active_object
+        return o is not None and (decals.is_decal(o) or o.type == "MESH")
+
+    def execute(self, context):
+        o = context.active_object
+        targets = [o] if decals.is_decal(o) else decals.decals_of(o)
+        n = len(targets)
+        for e in targets:
+            decals.remove_decal(e)
+        self.report({"INFO"}, f"Grit: removed {n} decal(s)")
+        return {"FINISHED"}
+
+
+class GRIT_OT_edit_decal(bpy.types.Operator):
+    """Change the active decal's blend settings in every material it is projected on"""
+    bl_idname = "grit.edit_decal"
+    bl_label = "Decal Settings"
+    bl_options = {"REGISTER", "UNDO"}
+    opacity: FloatProperty(name="Opacity", default=1.0, min=0.0, max=1.0)
+    wear_through: FloatProperty(name="Wear Through", default=0.0, min=0.0, max=1.0)
+    normal_strength: FloatProperty(name="Normal Strength", default=1.0, min=0.0, max=4.0)
+    height_strength: FloatProperty(name="Height Strength", default=1.0, min=0.0, max=10.0)
+
+    @classmethod
+    def poll(cls, context):
+        return decals.is_decal(context.active_object)
+
+    def invoke(self, context, event):
+        vals = decals.get_decal_params(context.active_object)
+        for k in ("opacity", "wear_through", "normal_strength", "height_strength"):
+            if k in vals:
+                setattr(self, k, vals[k])
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        decals.set_decal_param(context.active_object, opacity=self.opacity, wear_through=self.wear_through,
+                               normal_strength=self.normal_strength, height_strength=self.height_strength)
+        return {"FINISHED"}
+
+
+classes = (GRIT_OT_apply_hard_surface, GRIT_OT_add_imperfection, GRIT_OT_add_edge_wear, GRIT_OT_add_panels,
+           GRIT_OT_add_engraving, GRIT_OT_add_edge_attribute, GRIT_OT_add_greebles, GRIT_OT_bake_pbr,
+           GRIT_OT_make_seamless, GRIT_OT_rebuild_groups, GRIT_OT_add_weathering, GRIT_OT_add_edge_distance,
+           GRIT_OT_add_streaks, GRIT_OT_add_erode, GRIT_OT_add_panel_cells, GRIT_OT_add_trim_material, GRIT_OT_export_trim,
+           GRIT_OT_add_pipe_run, GRIT_OT_game_uv, GRIT_OT_check_uvs,
+           GRIT_OT_apply_base_material, GRIT_OT_guess_wear_roles, GRIT_OT_add_decal, GRIT_OT_place_decal,
+           GRIT_OT_remove_decal, GRIT_OT_edit_decal)

@@ -1,0 +1,354 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""UV quality checks, a 'Game UV' unwrap and bake gap filling (v0.2.1).
+
+Why: edit-mode Inset / Extrude interpolate the parent face's UVs into the new wall faces, so recessed or raised parts
+end up with zero-width UVs. A bake into such a layer smears one texel row over the whole wall ("stretched pixels
+inside"). Smart UV Project fixes it but Grit never re-unwraps a user's layer, so:
+  * uv_quality() measures collapsed / overlapping / stretched faces,
+  * game_unwrap() writes a NEW layer (Smart Project -> relax the curved charts -> average scale -> pack),
+  * fill_gaps() replaces the black background between islands by the nearest island pixel (no seam lines at mips).
+"""
+
+import math
+import bpy
+import bmesh
+import numpy as np
+
+GAME_UV = "UVGame"
+
+
+# ----------------------------------------------------------------------------------------------- metrics
+def _tri_fan(mesh):
+    n = len(mesh.polygons)
+    ls = np.empty(n, np.int64); tot = np.empty(n, np.int64)
+    mesh.polygons.foreach_get("loop_start", ls); mesh.polygons.foreach_get("loop_total", tot)
+    lv = np.empty(len(mesh.loops), np.int64); mesh.loops.foreach_get("vertex_index", lv)
+    k = tot - 2
+    f = np.repeat(np.arange(n), k)
+    off = np.arange(k.sum()) - np.repeat(np.cumsum(k) - k, k)
+    l0 = np.repeat(ls, k); l1 = l0 + off + 1; l2 = l1 + 1
+    return f, l0, l1, l2, lv
+
+
+def uv_quality(mesh, uv_name):
+    """Per-layer stats. collapsed_pct: % of surface whose texel density is < 10% of the mesh average (thin or
+    zero-width UVs -> stretched pixels). spread: area-weighted std of log2 texel density (0 = uniform).
+    overlap: UV area sum > 1 (stacked / mirrored islands, a unique bake cannot hold both)."""
+    layer = mesh.uv_layers.get(uv_name)
+    if layer is None or not len(mesh.polygons):
+        return None
+    uv = np.empty(len(mesh.loops) * 2, np.float32); layer.data.foreach_get("uv", uv)
+    uv = uv.reshape(-1, 2).astype(np.float64)
+    co = np.empty(len(mesh.vertices) * 3, np.float32); mesh.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3).astype(np.float64)
+    f, l0, l1, l2, lv = _tri_fan(mesh)
+    a, b, c = uv[l0], uv[l1], uv[l2]
+    s_uv = 0.5 * ((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1]))
+    A, B, C = co[lv[l0]], co[lv[l1]], co[lv[l2]]
+    a3 = 0.5 * np.linalg.norm(np.cross(B - A, C - A), axis=1)
+    nf = len(mesh.polygons)
+    fuv = np.bincount(f, np.abs(s_uv), nf); f3 = np.bincount(f, a3, nf)
+    ok = f3 > 1e-12
+    if not ok.any() or fuv[ok].sum() <= 0:
+        return dict(collapsed_pct=100.0, spread=99.0, overlap=False, out_of_01=False, uv_area=0.0, faces=nf)
+    g = fuv[ok].sum() / f3[ok].sum()
+    r = np.clip(fuv[ok] / f3[ok] / g, 1e-6, None)
+    w = f3[ok] / f3[ok].sum()
+    lr = np.log2(r); mu = float((w * lr).sum())
+    uv_area = float(np.abs(s_uv).sum())
+    return dict(collapsed_pct=round(100.0 * float(w[r < 0.1].sum()), 2),
+                spread=round(math.sqrt(float((w * (lr - mu) ** 2).sum())), 3),
+                overlap=uv_area > 1.02,
+                out_of_01=bool(uv.min() < -1e-4 or uv.max() > 1 + 1e-4),
+                uv_area=round(uv_area, 3), faces=nf)
+
+
+def texel_density(mesh, uv_name, resolution, matrix_world=None, unit_scale=1.0):
+    """Average texel density of a UV layer in px per metre at `resolution` (area weighted: sqrt of UV area over
+    world-space surface area). matrix_world applies the object scale; unit_scale is the scene's Unit Scale.
+    None when the layer or the surface is empty."""
+    layer = mesh.uv_layers.get(uv_name)
+    if layer is None or not len(mesh.polygons):
+        return None
+    uv = np.empty(len(mesh.loops) * 2, np.float32); layer.data.foreach_get("uv", uv)
+    uv = uv.reshape(-1, 2).astype(np.float64)
+    co = np.empty(len(mesh.vertices) * 3, np.float32); mesh.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3).astype(np.float64)
+    if matrix_world is not None:
+        co = co @ np.array(matrix_world.to_3x3(), np.float64).T
+    f, l0, l1, l2, lv = _tri_fan(mesh)
+    a, b, c = uv[l0], uv[l1], uv[l2]
+    s_uv = np.abs(0.5 * ((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1]))).sum()
+    A, B, C = co[lv[l0]], co[lv[l1]], co[lv[l2]]
+    s_3d = (0.5 * np.linalg.norm(np.cross(B - A, C - A), axis=1)).sum() * unit_scale * unit_scale
+    if s_3d <= 1e-12 or s_uv <= 0:
+        return None
+    return float(math.sqrt(s_uv / s_3d) * resolution)
+
+
+def resolution_for_density(density_px_m, resolution, target_px_m, sizes=(256, 512, 1024, 2048, 4096, 8192)):
+    """Smallest texture size that reaches target_px_m, given the density measured at `resolution`."""
+    if not density_px_m or density_px_m <= 0:
+        return None
+    need = resolution * target_px_m / density_px_m
+    return next((s for s in sizes if s >= need * 0.999), sizes[-1])
+
+
+def needs_unwrap(q, collapsed_limit=2.0):
+    """True when a bake into this layer would visibly smear or fight (collapsed or overlapping UVs)."""
+    return q is None or q["collapsed_pct"] > collapsed_limit or (q["overlap"] and not q["out_of_01"])
+
+
+def describe(q):
+    if q is None:
+        return "no UVs"
+    bits = []
+    if q["collapsed_pct"] > 0.05:
+        bits.append(f"{q['collapsed_pct']}% of the surface has collapsed/thin UVs (stretched pixels)")
+    if q["overlap"]:
+        bits.append(f"overlapping UVs (area {q['uv_area']})")
+    if q["spread"] > 1.0:
+        bits.append(f"texel density varies by {q['spread']} stops")
+    return "; ".join(bits) or f"ok (density spread {q['spread']} stops)"
+
+
+# ----------------------------------------------------------------------------------------------- unwrap
+def _islands(bm, lay, use_seams=False):
+    parent = list(range(len(bm.faces)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for e in bm.edges:
+        ll = e.link_loops
+        if len(ll) != 2:
+            continue
+        l1, l2 = ll
+        if use_seams:
+            if e.seam:
+                continue
+        else:
+            a1, b1 = l1[lay].uv, l1.link_loop_next[lay].uv
+            a2, b2 = l2.link_loop_next[lay].uv, l2[lay].uv
+            if (a1 - a2).length > 1e-5 or (b1 - b2).length > 1e-5:
+                continue
+        parent[find(l1.face.index)] = find(l2.face.index)
+    groups = {}
+    for f in bm.faces:
+        groups.setdefault(find(f.index), []).append(f)
+    return list(groups.values())
+
+
+def _angle_error(faces, lay):
+    err = area = 0.0
+    for f in faces:
+        fa = f.calc_area()
+        e = 0.0
+        for l in f.loops:
+            p, r = l.link_loop_prev, l.link_loop_next
+            v1, v2 = p.vert.co - l.vert.co, r.vert.co - l.vert.co
+            u1, u2 = p[lay].uv - l[lay].uv, r[lay].uv - l[lay].uv
+            if v1.length < 1e-12 or v2.length < 1e-12:
+                continue
+            a2 = u1.angle(u2, 0.0) if u1.length > 1e-12 and u2.length > 1e-12 else 0.0
+            e += abs(v1.angle(v2, 0.0) - a2)
+        err += fa * e / max(len(f.loops), 1)
+        area += fa
+    return math.degrees(err / area) if area > 0 else 0.0
+
+
+def _unmirror(bm, lay):
+    """Smart Project can return mirrored charts (negative UV winding). Tangent-space bakes cope, but mirrored charts
+    confuse texture painting and some engines' tangent setups, so flip them back (mirror U about the chart centre)."""
+    n = 0
+    for isl in _islands(bm, lay):
+        area = 0.0
+        for f in isl:
+            uvs = [l[lay].uv for l in f.loops]
+            area += sum(uvs[i].x * uvs[i - 1].y - uvs[i - 1].x * uvs[i].y for i in range(len(uvs))) * -0.5
+        if area < 0:
+            us = [l[lay].uv.x for f in isl for l in f.loops]
+            c = 0.5 * (min(us) + max(us))
+            for f in isl:
+                for l in f.loops:
+                    l[lay].uv.x = 2 * c - l[lay].uv.x
+            n += 1
+    return n
+
+
+def game_unwrap(obj, layer=GAME_UV, resolution=1024, margin_px=8, angle_limit=66.0, relax_above=1.0,
+                rotate=True):
+    """Write a game-ready layout into a NEW (or Grit-owned) UV layer of obj.data; other layers are untouched and the
+    mesh's seam flags are restored afterwards.
+      1 Smart UV Project (angle_limit, area weight 0): planar hard-surface charts come out distortion-free;
+      2 charts whose angle error > relax_above deg (curved: pipes, domes, bevel rounds) get seams from their island
+        border and a real unwrap (Angle Based, same result on 4.2 / 4.5 / 5.2), which removes most of the
+        projection stretch;
+      3 Average Islands Scale (uniform texel density) and Pack Islands (Concave, any rotation, margin SCALED: it is
+        3-10x faster than FRACTION in 5.2 and packs ~10% tighter) with a gap of >= 2 x margin_px.
+    Returns stats incl. the measured smallest island gap in px."""
+    me = obj.data
+    if obj.type != "MESH" or not len(me.polygons):
+        raise RuntimeError("Game UV needs a mesh with faces")
+    prev_active = bpy.context.view_layer.objects.active
+    prev_mode = obj.mode
+    lay_obj = me.uv_layers.get(layer) or me.uv_layers.new(name=layer)
+    if lay_obj is None:
+        raise RuntimeError("Could not add a UV layer (8 layers max)")
+    prev_uv_active = me.uv_layers.active.name if me.uv_layers.active else None
+    me.uv_layers.active = lay_obj
+    seams = np.empty(len(me.edges), bool)
+    me.edges.foreach_get("use_seam", seams)
+    ts = bpy.context.scene.tool_settings
+    prev_sync = ts.use_uv_select_sync
+    gap_uv = 2.0 * margin_px / resolution
+    relaxed = mirrored = 0
+    # edit mode is multi-object: every other selected mesh would be unwrapped and packed together with obj
+    prev_sel = [o for o in bpy.context.view_layer.objects if o.select_get()]
+    for o in prev_sel:
+        o.select_set(False)
+    obj.select_set(True)
+    try:
+        with bpy.context.temp_override(active_object=obj, object=obj, selected_objects=[obj],
+                                       selected_editable_objects=[obj]):
+            bpy.context.view_layer.objects.active = obj
+            if obj.mode != "EDIT":
+                bpy.ops.object.mode_set(mode="EDIT")
+            ts.use_uv_select_sync = True
+            bpy.ops.mesh.reveal()
+            bpy.ops.mesh.select_mode(type="FACE")
+            bpy.ops.mesh.select_all(action="SELECT")
+            bpy.ops.uv.smart_project(angle_limit=math.radians(angle_limit), island_margin=0.0, area_weight=0.0)
+            if relax_above > 0:
+                bm = bmesh.from_edit_mesh(me)
+                lay = bm.loops.layers.uv[layer]
+                bad = [isl for isl in _islands(bm, lay) if len(isl) > 1 and _angle_error(isl, lay) > relax_above]
+                if bad:
+                    badset = {f.index for isl in bad for f in isl}
+                    for f in bm.faces:
+                        f.select = f.index in badset
+                    bmesh.update_edit_mesh(me)
+                    bpy.ops.uv.seams_from_islands(mark_seams=True, mark_sharp=False)
+                    bpy.ops.uv.unwrap(method="ANGLE_BASED", margin=0.0)
+                    relaxed = len(badset)
+                    bpy.ops.mesh.select_all(action="SELECT")
+            bm = bmesh.from_edit_mesh(me)
+            lay = bm.loops.layers.uv[layer]
+            mirrored = _unmirror(bm, lay)
+            if mirrored:
+                bmesh.update_edit_mesh(me)
+            bpy.ops.uv.average_islands_scale()
+            kw = dict(rotate=rotate, margin_method="SCALED", margin=gap_uv * 1.45, shape_method="CONCAVE")
+            if rotate:
+                kw["rotate_method"] = "ANY"
+            bpy.ops.uv.pack_islands(**kw)
+            bpy.ops.object.mode_set(mode="OBJECT")
+            if prev_mode != "OBJECT":
+                bpy.ops.object.mode_set(mode=prev_mode)
+    finally:
+        ts.use_uv_select_sync = prev_sync
+        if obj.mode == "OBJECT":
+            me.edges.foreach_set("use_seam", seams)
+            me.update()
+        bpy.context.view_layer.objects.active = prev_active
+        obj.select_set(False)
+        for o in prev_sel:
+            o.select_set(True)
+    if prev_uv_active and prev_uv_active in me.uv_layers:
+        me.uv_layers.active = me.uv_layers[prev_uv_active]
+    q = uv_quality(me, layer) or {}
+    q["relaxed_faces"] = relaxed
+    q["unmirrored_islands"] = mirrored
+    q["min_gap_px"] = min_island_gap_px(me, layer, resolution)
+    return q
+
+
+def min_island_gap_px(mesh, uv_name, resolution=1024, max_segments=40000):
+    """Smallest distance between boundary edges of different UV islands, in px at resolution (None if 1 island)."""
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    try:
+        lay = bm.loops.layers.uv.get(uv_name)
+        if lay is None:
+            return None
+        bm.faces.ensure_lookup_table()
+        isl_of = {}
+        for k, isl in enumerate(_islands(bm, lay)):
+            for f in isl:
+                isl_of[f.index] = k
+        if len(set(isl_of.values())) < 2:
+            return None
+        segs = []
+        for e in bm.edges:
+            ll = e.link_loops
+            if len(ll) == 2 and isl_of[ll[0].face.index] == isl_of[ll[1].face.index]:
+                l1, l2 = ll
+                if (l1[lay].uv - l2.link_loop_next[lay].uv).length < 1e-5 and \
+                        (l1.link_loop_next[lay].uv - l2[lay].uv).length < 1e-5:
+                    continue
+            for l in ll:
+                segs.append((isl_of[l.face.index], *l[lay].uv, *l.link_loop_next[lay].uv))
+    finally:
+        bm.free()
+    if not segs or len(segs) > max_segments:
+        return None
+    s = np.array(segs)
+    isl, A, B = s[:, 0].astype(np.int64), s[:, 1:3], s[:, 3:5]
+    D = B - A
+    dd = np.maximum((D * D).sum(1), 1e-20)
+    best = np.inf
+    for i in range(0, len(A), 256):
+        P = A[i:i + 256, None, :]
+        t = np.clip(((P - A[None]) * D[None]).sum(-1) / dd[None], 0.0, 1.0)
+        dist = np.linalg.norm(P - (A[None] + t[..., None] * D[None]), axis=-1)
+        dist[isl[i:i + 256, None] == isl[None]] = np.inf
+        best = min(best, float(dist.min()))
+    return None if not np.isfinite(best) else round(best * resolution, 1)
+
+
+# ----------------------------------------------------------------------------------------------- gap fill
+def nearest_index(covered):
+    """Jump-flood nearest covered pixel for every pixel. covered: (H, W) bool. Returns flat indices (H*W,)."""
+    h, w = covered.shape
+    yy, xx = np.mgrid[0:h, 0:w]
+    sy = np.where(covered, yy, -1).astype(np.int32)
+    sx = np.where(covered, xx, -1).astype(np.int32)
+    big = np.int64(1) << 40
+    n = 1 << int(math.ceil(math.log2(max(h, w, 2))))
+    steps = []
+    while n > 1:
+        n //= 2
+        steps.append(n)
+    for step in steps + [1]:          # JFA+1: an extra unit pass fixes most JFA misses
+        best_d = np.where(sy >= 0, (sy - yy).astype(np.int64) ** 2 + (sx - xx).astype(np.int64) ** 2, big)
+        by, bx = sy.copy(), sx.copy()
+        for dy in (-step, 0, step):
+            for dx in (-step, 0, step):
+                if dy == 0 and dx == 0:
+                    continue
+                ny = np.roll(sy, (dy, dx), (0, 1)); nx = np.roll(sx, (dy, dx), (0, 1))
+                # no wrap-around across the image border
+                valid = ny >= 0
+                if dy > 0: valid[:dy] = False
+                if dy < 0: valid[dy:] = False
+                if dx > 0: valid[:, :dx] = False
+                if dx < 0: valid[:, dx:] = False
+                d = np.where(valid, (ny - yy).astype(np.int64) ** 2 + (nx - xx).astype(np.int64) ** 2, big)
+                better = d < best_d
+                best_d = np.where(better, d, best_d)
+                by = np.where(better, ny, by); bx = np.where(better, nx, bx)
+        sy, sx = by, bx
+    sy = np.where(sy < 0, 0, sy); sx = np.where(sx < 0, 0, sx)
+    return (sy.astype(np.int64) * w + sx).ravel()
+
+
+def fill_gaps(px, covered, nearest=None):
+    """px (H, W, C) float array; every pixel outside `covered` takes the value of its nearest covered pixel."""
+    if nearest is None:
+        nearest = nearest_index(covered)
+    flat = px.reshape(-1, px.shape[-1])
+    out = flat[nearest].reshape(px.shape)
+    out[covered] = px[covered]
+    return out

@@ -1,0 +1,168 @@
+{
+ "name": "Grit sample decals",
+ "license": "CC BY-SA 4.0",
+ "grid": 4,
+ "size": 1024,
+ "maps": {
+  "albedo": "grit_decal_atlas_albedo.png",
+  "normal": "grit_decal_atlas_normal.png",
+  "height": "grit_decal_atlas_height.png"
+ },
+ "normal_convention": "OpenGL",
+ "cells": [
+  {
+   "name": "warning_stripes",
+   "rect": [
+    0.0,
+    0.75,
+    0.5,
+    1.0
+   ],
+   "aspect": 2.0,
+   "kind": "stencil"
+  },
+  {
+   "name": "caution_triangle",
+   "rect": [
+    0.5,
+    0.75,
+    0.75,
+    1.0
+   ],
+   "aspect": 1.0,
+   "kind": "stencil"
+  },
+  {
+   "name": "arrow",
+   "rect": [
+    0.75,
+    0.75,
+    1.0,
+    1.0
+   ],
+   "aspect": 1.0,
+   "kind": "stencil"
+  },
+  {
+   "name": "number_01",
+   "rect": [
+    0.0,
+    0.5,
+    0.25,
+    0.75
+   ],
+   "aspect": 1.0,
+   "kind": "stencil"
+  },
+  {
+   "name": "number_07",
+   "rect": [
+    0.25,
+    0.5,
+    0.5,
+    0.75
+   ],
+   "aspect": 1.0,
+   "kind": "stencil"
+  },
+  {
+   "name": "number_12",
+   "rect": [
+    0.5,
+    0.5,
+    0.75,
+    0.75
+   ],
+   "aspect": 1.0,
+   "kind": "stencil"
+  },
+  {
+   "name": "number_42",
+   "rect": [
+    0.75,
+    0.5,
+    1.0,
+    0.75
+   ],
+   "aspect": 1.0,
+   "kind": "stencil"
+  },
+  {
+   "name": "rune_1",
+   "rect": [
+    0.0,
+    0.25,
+    0.25,
+    0.5
+   ],
+   "aspect": 1.0,
+   "kind": "rune"
+  },
+  {
+   "name": "rune_2",
+   "rect": [
+    0.25,
+    0.25,
+    0.5,
+    0.5
+   ],
+   "aspect": 1.0,
+   "kind": "rune"
+  },
+  {
+   "name": "rune_3",
+   "rect": [
+    0.5,
+    0.25,
+    0.75,
+    0.5
+   ],
+   "aspect": 1.0,
+   "kind": "rune"
+  },
+  {
+   "name": "rune_4",
+   "rect": [
+    0.75,
+    0.25,
+    1.0,
+    0.5
+   ],
+   "aspect": 1.0,
+   "kind": "rune"
+  },
+  {
+   "name": "emblem",
+   "rect": [
+    0.0,
+    0.0,
+    0.25,
+    0.25
+   ],
+   "aspect": 1.0,
+   "kind": "badge"
+  },
+  {
+   "name": "label_plate",
+   "rect": [
+    0.25,
+    0.0,
+    0.75,
+    0.25
+   ],
+   "aspect": 2.0,
+   "kind": "badge"
+  },
+  {
+   "name": "serial_code",
+   "rect": [
+    0.75,
+    0.0,
+    1.0,
+    0.25
+   ],
+   "aspect": 1.0,
+   "kind": "stencil"
+  }
+ ]
+}

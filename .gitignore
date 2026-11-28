@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.blend1
+*.blend2
+dist/
+.venv/
+.vscode/
+.idea/
+textures_baked/
+trims/

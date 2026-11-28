@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Grit - procedural hard-surface texturing for sci-fi and fantasy assets.
+
+Node groups are generated from Python at use time, so they match the running Blender version.
+"""
+
+import bpy
+from bpy.props import (BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty)
+
+from . import library, materials, operators, ui, shader_groups, geo_groups, bake, seamless, weathering, trim, uvtools  # noqa: F401
+from . import decals, base_materials  # noqa: F401
+
+VERSION = (0, 5, 0)   # keep in sync with blender_manifest.toml
+
+
+# Blender 4.5+ warns about "//" paths unless the property opts in (flag absent before 4.5).
+_REL = {"options": {"PATH_SUPPORTS_BLEND_RELATIVE"}} if bpy.app.version >= (4, 5, 0) else {}
+
+
+def _imperf_items(self, context):
+    return library.enum_items("imperfection")
+
+
+class GRIT_Preferences(bpy.types.AddonPreferences):
+    bl_idname = __package__
+    user_texture_dir: StringProperty(
+        name="Extra Texture Folder", subtype="DIR_PATH", **_REL,
+        description="Folder with more imperfection maps, e.g. the 'imperfections' folder of the sandner-art/textures repo")
+
+    pack_bundled: BoolProperty(
+        name="Pack Bundled Textures", default=True,
+        description="Pack the bundled maps a material uses into the .blend, so the file renders on machines "
+                    "without Grit (each map adds 0.1-2 MB to the file)")
+
+    def draw(self, context):
+        self.layout.prop(self, "user_texture_dir")
+        self.layout.prop(self, "pack_bundled")
+        self.layout.label(text="Bundled maps: " + library.BUNDLED_DIR)
+
+
+class GRIT_SceneSettings(bpy.types.PropertyGroup):
+    preset: EnumProperty(name="Preset", items=materials.preset_items)
+    imperfection_map: EnumProperty(name="Imperfection Map", items=_imperf_items)
+    greeble_collection: PointerProperty(name="Kitbash Collection", type=bpy.types.Collection,
+                                        description="Optional collection of parts to scatter as greebles")
+    seamless_image: PointerProperty(name="Image", type=bpy.types.Image)
+    bake_output: StringProperty(name="Output", subtype="DIR_PATH", default="//textures_baked/", **_REL)
+    bake_resolution: EnumProperty(name="Resolution", default="1024", items=[
+        (str(r), f"{r} px", "") for r in (256, 512, 1024, 2048, 4096)])
+    bake_samples: IntProperty(name="Samples", default=16, min=1, max=4096)
+    bake_margin: IntProperty(name="Margin", default=8, min=0, max=64)
+    bake_base_color: BoolProperty(name="Base Color", default=True)
+    bake_roughness: BoolProperty(name="Roughness", default=True)
+    bake_metallic: BoolProperty(name="Metallic", default=True)
+    bake_normal: BoolProperty(name="Normal", default=True)
+    bake_ao: BoolProperty(name="AO", default=True)
+    bake_height: BoolProperty(name="Height", default=True)
+    bake_pack_orm: BoolProperty(name="Pack ORM (AO/Rough/Metal)", default=True)
+    bake_directx_normal: BoolProperty(name="Also DirectX Normal (Unreal)", default=False)
+    bake_make_material: BoolProperty(name="Create Baked Material", default=False)
+    bake_engine: EnumProperty(name="Engine Set", default="NONE", items=[
+        ("NONE", "None", "Only the generic maps")] + [(k, v["label"], "Also write the maps with this engine's "
+                                                         "file names and channel packing, into a sub-folder")
+                                                        for k, v in bake.ENGINES.items()],
+        description="Unreal: T_Name_BC / _N (DirectX) / _ORM. Unity: _BaseMap, _Normal, _MetallicSmoothness, "
+                    "_Occlusion. Unity HDRP: _MaskMap. Godot / glTF: _albedo, _normal, _orm")
+    bake_game_asset: BoolProperty(
+        name="Create Game-Ready Copy", default=False,
+        description="Keep the baked mesh as '<name>_game': modifiers applied, only the baked UV map (as channel 0, "
+                    "the one engines read) and the baked image material. The original object stays as it is")
+    texel_target: FloatProperty(name="Target px/m", default=512.0, min=1.0, max=100000.0,
+                                description="Texel density to aim for. Check UVs and the bake report tell which "
+                                            "texture size reaches it")
+    bake_uv_map: StringProperty(name="UV Map", default="",
+                                description="UV layer of the evaluated mesh to bake into (empty = active render UV). "
+                                            "Pipe Run: 'UVUnique' for unique maps; 'UVMap' is the tiling trim layout")
+    bake_trim_safe_margin: BoolProperty(name="Trim-Safe Margin", default=True,
+                                        description="Clamp the margin to the trim gutter / UV island gap so it cannot "
+                                                    "bleed into a neighbouring trim row")
+    bake_uv_mode: EnumProperty(name="Bake UV", default="AUTO", items=[
+        ("AUTO", "Auto", "Use the chosen UV layer; if it has collapsed (zero-width walls after Inset/Extrude) or "
+                         "overlapping UVs, bake into a new 'UVGame' layout instead (existing layers stay untouched)"),
+        ("EXISTING", "Existing", "Always bake into the chosen UV layer (v0.2 behaviour); only warn about bad UVs"),
+        ("GAME", "Game UV", "Always bake into a fresh 'UVGame' layout (Smart Project, relaxed curved charts, packed)")],
+        description="What to do when the UV layer would smear the bake")
+    bake_fill_gaps: BoolProperty(name="Fill Gaps", default=True,
+                                 description="Fill all texels between UV islands with the nearest island texel, so "
+                                             "seams stay clean at lower mip levels (no dark lines along edges)")
+    uv_margin_px: IntProperty(name="Island Gap px", default=8, min=1, max=64,
+                              description="Game UV: half the gap between islands, in px of the bake resolution")
+    # v0.2
+    weather_kind: EnumProperty(name="Layer", items=weathering.kind_items)
+    trim_kind: EnumProperty(name="Trim", items=[(k, v, v) for k, v in trim.KINDS.items()])
+    trim_resolution: EnumProperty(name="Trim Size", default="1024", items=[
+        (str(r), f"{2 * r} x {r}", "") for r in (256, 512, 1024, 2048)])
+    trim_output: StringProperty(name="Trim Output", subtype="DIR_PATH", default="//trims/", **_REL)
+    # v0.3
+    bake_emission: BoolProperty(name="Emission", default=False, description="Also bake an emission map (HDR peak "
+                                "stored as the emission strength)")
+    all_materials: BoolProperty(name="Apply to All Materials", default=False,
+                                description="Presets and layers keep every material and add the wear to each one")
+    material_border: BoolProperty(name="Wear Material Borders", default=True,
+                                  description="Borders between materials count as worn edges (Edge Distance)")
+    base_material: EnumProperty(name="Base Material", items=base_materials.base_items)
+    base_wear_preset: EnumProperty(name="Wear", items=materials.wear_preset_items)
+    decal_cell: EnumProperty(name="Decal", items=decals.cell_items)
+    decal_size: FloatProperty(name="Size", default=0.4, min=0.0001, max=1000.0, subtype="DISTANCE")
+    decal_wear_through: FloatProperty(name="Wear Through", default=0.0, min=0.0, max=1.0,
+                                      description="0: decal pristine on top of the wear; 1: edge-wear chips cut it")
+    decal_depth: FloatProperty(name="Depth", default=0.0, min=0.0, max=1000.0, subtype="DISTANCE",
+                               description="How far the decal reaches above and below the surface. 0 = automatic: "
+                                           "a quarter of the size, shortened to stop before an inner wall")
+    decal_where: EnumProperty(name="Place At", default="CURSOR", items=[
+        ("CURSOR", "3D Cursor", ""), ("SELECTION", "Selected Faces", ""), ("CENTER", "Top Center", "")])
+
+
+classes = (GRIT_Preferences, GRIT_SceneSettings) + operators.classes + tuple(ui.classes)
+
+
+def register():
+    for c in classes:
+        bpy.utils.register_class(c)
+    bpy.types.Scene.grit = PointerProperty(type=GRIT_SceneSettings)
+    bpy.types.Material.grit_wear_role = EnumProperty(
+        name="Wear Role", items=materials.WEAR_ROLES, default="AUTO",
+        description="How Grit wears this material with 'Apply to All Materials'")
+
+
+def unregister():
+    del bpy.types.Scene.grit
+    del bpy.types.Material.grit_wear_role
+    for c in reversed(classes):
+        bpy.utils.unregister_class(c)
+    library.unregister()
