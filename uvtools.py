@@ -106,7 +106,8 @@ def describe(q):
     if q["collapsed_pct"] > 0.05:
         bits.append(f"{q['collapsed_pct']}% of the surface has collapsed/thin UVs (stretched pixels)")
     if q["overlap"]:
-        bits.append(f"overlapping UVs (area {q['uv_area']})")
+        n = q.get("overlap_faces")
+        bits.append(f"overlapping UVs ({n} faces)" if n else f"overlapping UVs (area {q['uv_area']})")
     if q["spread"] > 1.0:
         bits.append(f"texel density varies by {q['spread']} stops")
     return "; ".join(bits) or f"ok (density spread {q['spread']} stops)"
@@ -179,9 +180,14 @@ def _unmirror(bm, lay):
 
 
 def game_unwrap(obj, layer=GAME_UV, resolution=1024, margin_px=8, angle_limit=66.0, relax_above=1.0,
-                rotate=True):
+                rotate=True, seam_mode="ANGLE"):
     """Write a game-ready layout into a NEW (or Grit-owned) UV layer of obj.data; other layers are untouched and the
     mesh's seam flags are restored afterwards.
+    seam_mode 'MARKED' (v0.6): islands are cut where YOU say: at marked seams, at edges marked sharp, and at edges
+    steeper than angle_limit; everything else stays in one island and gets a real unwrap. A hard (sharp) edge
+    inside a UV island shades wrong in a tangent-space normal map, which is why sharp edges count. Islands that
+    still distort badly (a closed smooth shape without seams) fall back to the projection below.
+    seam_mode 'ANGLE' (default):
       1 Smart UV Project (angle_limit, area weight 0): planar hard-surface charts come out distortion-free;
       2 charts whose angle error > relax_above deg (curved: pipes, domes, bevel rounds) get seams from their island
         border and a real unwrap (Angle Based, same result on 4.2 / 4.5 / 5.2), which removes most of the
@@ -220,11 +226,40 @@ def game_unwrap(obj, layer=GAME_UV, resolution=1024, margin_px=8, angle_limit=66
             bpy.ops.mesh.reveal()
             bpy.ops.mesh.select_mode(type="FACE")
             bpy.ops.mesh.select_all(action="SELECT")
-            bpy.ops.uv.smart_project(angle_limit=math.radians(angle_limit), island_margin=0.0, area_weight=0.0)
-            if relax_above > 0:
+            marked = seam_mode == "MARKED"
+            badset = set()
+            if marked:
+                bm = bmesh.from_edit_mesh(me)
+                lim = math.radians(angle_limit)
+                for e in bm.edges:
+                    if not e.smooth or (len(e.link_faces) == 2 and e.calc_face_angle(0.0) > lim):
+                        e.seam = True
+                bm.faces.ensure_lookup_table()
+                lay = bm.loops.layers.uv[layer]
+                # a piece with no seam and no open border on it is a closed shell: it cannot be flattened
+                closed = {f.index for isl in _islands(bm, lay, use_seams=True)
+                          if not any(e.seam or len(e.link_faces) != 2 for f in isl for e in f.edges) for f in isl}
+                bmesh.update_edit_mesh(me)
+                bpy.ops.uv.unwrap(method="ANGLE_BASED", margin=0.0)
                 bm = bmesh.from_edit_mesh(me)
                 lay = bm.loops.layers.uv[layer]
-                bad = [isl for isl in _islands(bm, lay) if len(isl) > 1 and _angle_error(isl, lay) > relax_above]
+                badset = set(closed)
+                for isl in _islands(bm, lay, use_seams=True):
+                    if _angle_error(isl, lay) > 12.0:
+                        badset.update(f.index for f in isl)
+                if badset:                      # these fall back to the projection (and its relax step below)
+                    for f in bm.faces:
+                        f.select = f.index in badset
+                    bmesh.update_edit_mesh(me)
+                    bpy.ops.uv.smart_project(angle_limit=lim, island_margin=0.0, area_weight=0.0)
+                    bpy.ops.mesh.select_all(action="SELECT")
+            else:
+                bpy.ops.uv.smart_project(angle_limit=math.radians(angle_limit), island_margin=0.0, area_weight=0.0)
+            if relax_above > 0 and (not marked or badset):
+                bm = bmesh.from_edit_mesh(me)
+                lay = bm.loops.layers.uv[layer]
+                bad = [isl for isl in _islands(bm, lay) if len(isl) > 1 and _angle_error(isl, lay) > relax_above
+                       and (not marked or isl[0].index in badset)]
                 if bad:
                     badset = {f.index for isl in bad for f in isl}
                     for f in bm.faces:
@@ -263,6 +298,113 @@ def game_unwrap(obj, layer=GAME_UV, resolution=1024, margin_px=8, angle_limit=66
     q["unmirrored_islands"] = mirrored
     q["min_gap_px"] = min_island_gap_px(me, layer, resolution)
     return q
+
+
+def overlapping_faces(obj, layer):
+    """Number of faces whose UVs overlap another face's in `layer` (Blender's own UV overlap test, in Edit Mode).
+    Catches stacked or mirrored islands even when the layout is far from full, which the area sum in uv_quality
+    cannot. obj must be linked to the view layer. None if the test could not run."""
+    me = obj.data
+    if obj.type != "MESH" or layer not in me.uv_layers or not len(me.polygons):
+        return None
+    prev_active = bpy.context.view_layer.objects.active
+    prev_sel = [o for o in bpy.context.view_layer.objects if o.select_get()]
+    prev_uv = me.uv_layers.active.name if me.uv_layers.active else None
+    ts = bpy.context.scene.tool_settings
+    prev_sync = ts.use_uv_select_sync
+    count = None
+    try:
+        for o in prev_sel:
+            o.select_set(False)
+        obj.select_set(True)
+        me.uv_layers.active = me.uv_layers[layer]
+        with bpy.context.temp_override(active_object=obj, object=obj, selected_objects=[obj],
+                                       selected_editable_objects=[obj]):
+            bpy.context.view_layer.objects.active = obj
+            bpy.ops.object.mode_set(mode="EDIT")
+            try:
+                ts.use_uv_select_sync = True
+                bpy.ops.mesh.reveal()
+                bpy.ops.mesh.select_mode(type="FACE")
+                bpy.ops.mesh.select_all(action="DESELECT")
+                bpy.ops.uv.select_overlap()
+                bm = bmesh.from_edit_mesh(me)
+                count = sum(1 for f in bm.faces if f.select)
+                bpy.ops.mesh.select_all(action="DESELECT")
+            finally:
+                bpy.ops.object.mode_set(mode="OBJECT")
+    except RuntimeError:
+        count = None
+    finally:
+        ts.use_uv_select_sync = prev_sync
+        if prev_uv and prev_uv in me.uv_layers:
+            me.uv_layers.active = me.uv_layers[prev_uv]
+        obj.select_set(False)
+        for o in prev_sel:
+            o.select_set(True)
+        bpy.context.view_layer.objects.active = prev_active
+    return count
+
+
+def refine_overlap(obj, layer, quality):
+    """Add the exact overlap count to a uv_quality dict (and set 'overlap' when faces really overlap)."""
+    if quality is None or quality.get("out_of_01"):
+        return quality
+    n = overlapping_faces(obj, layer)
+    if n is not None:
+        quality["overlap_faces"] = n
+        quality["overlap"] = bool(quality["overlap"] or n > 0)
+    return quality
+
+
+def pack_together(objs, layer=GAME_UV, resolution=1024, margin_px=8, unit_scale=1.0):
+    """Pack the `layer` UVs of several objects into one shared 0..1 square, all at the same texel density (object
+    scale counted). Each object must already have its own layout in `layer`. Returns stats."""
+    gap_uv = 2.0 * margin_px / resolution
+    for o in objs:
+        d = texel_density(o.data, layer, 1.0, o.matrix_world, unit_scale)      # UV units per metre
+        if not d:
+            continue
+        lay = o.data.uv_layers[layer]
+        uv = np.empty(len(o.data.loops) * 2, np.float32)
+        lay.data.foreach_get("uv", uv)
+        lay.data.foreach_set("uv", (uv / d).astype(np.float32))
+        o.data.uv_layers.active = lay
+    prev_active = bpy.context.view_layer.objects.active
+    prev_sel = [o for o in bpy.context.view_layer.objects if o.select_get()]
+    ts = bpy.context.scene.tool_settings
+    prev_sync = ts.use_uv_select_sync
+    for o in prev_sel:
+        o.select_set(False)
+    for o in objs:
+        o.select_set(True)
+    try:
+        with bpy.context.temp_override(active_object=objs[0], object=objs[0], selected_objects=list(objs),
+                                       selected_editable_objects=list(objs)):
+            bpy.context.view_layer.objects.active = objs[0]
+            bpy.ops.object.mode_set(mode="EDIT")          # multi-object edit mode: all of objs
+            try:
+                ts.use_uv_select_sync = True
+                bpy.ops.mesh.reveal()
+                bpy.ops.mesh.select_mode(type="FACE")
+                bpy.ops.mesh.select_all(action="SELECT")
+                bpy.ops.uv.pack_islands(rotate=True, rotate_method="ANY", margin_method="SCALED",
+                                        margin=gap_uv * 1.45, shape_method="CONCAVE", scale=True)
+            finally:
+                bpy.ops.object.mode_set(mode="OBJECT")
+    finally:
+        ts.use_uv_select_sync = prev_sync
+        for o in objs:
+            o.select_set(False)
+        for o in prev_sel:
+            o.select_set(True)
+        bpy.context.view_layer.objects.active = prev_active
+    dens = [texel_density(o.data, layer, resolution, o.matrix_world, unit_scale) for o in objs]
+    dens = [d for d in dens if d]
+    area = sum((uv_quality(o.data, layer) or {}).get("uv_area", 0.0) for o in objs)
+    return dict(objects=len(objs), uv_area=round(area, 3),
+                texel_density=round(sum(dens) / len(dens), 1) if dens else None,
+                density_spread_pct=round(100.0 * (max(dens) - min(dens)) / max(dens), 2) if dens else None)
 
 
 def min_island_gap_px(mesh, uv_name, resolution=1024, max_segments=40000):

@@ -626,3 +626,85 @@ def apply_to_all_materials(obj, preset="SCIFI_HULL", imperf_path=None, imperf_sc
     if geometry_effects and cfg.get("streaks"):
         add_streak_modifier(obj)
     return roles
+
+
+# ---------------------------------------------------------------------------------------------
+# v0.6: per-object variation
+# ---------------------------------------------------------------------------------------------
+VARY_TAG = "grit_vary"
+SEED_PROP = "grit_seed"       # object custom property, 0..1; read in the material by an Attribute node
+
+
+def reseed(objs):
+    """Give every object its own 'grit_seed' (0..1). Objects without one use 0, the unvaried look."""
+    import random
+    used = set()
+    for o in objs:
+        v = round(random.uniform(0.05, 1.0), 4)
+        while v in used:
+            v = round(random.uniform(0.05, 1.0), 4)
+        used.add(v)
+        o[SEED_PROP] = v
+
+
+def vary_per_object(obj, enable=True, amount=1.0):
+    """Make objects that share a material look different: the object's 'grit_seed' custom property shifts the Seed
+    of every weathering layer and the position of every box-projected imperfection map. Without it, every
+    duplicate carries the identical rust patch in the identical place. The seed is a stored property (not Object
+    Info > Random), so a bake of the object's copy shows exactly what the viewport shows, and renaming the object
+    changes nothing. enable=False removes the nodes again. Returns the number of layers that now vary."""
+    from . import weathering
+    count = 0
+    mats = []
+    for slot in obj.material_slots:
+        if slot.material and slot.material.node_tree and slot.material not in mats:
+            mats.append(slot.material)
+    for mat in mats:
+        nt = mat.node_tree
+        for n in [n for n in nt.nodes if n.get(VARY_TAG)]:
+            nt.nodes.remove(n)
+        if not enable:
+            continue
+        info = nt.nodes.new("ShaderNodeAttribute")
+        info.attribute_type = "OBJECT"
+        info.attribute_name = SEED_PROP
+        info[VARY_TAG] = 1
+        info.label = "Grit Vary per Object"
+        bsdf, _out = find_principled(mat)
+        x, y = (bsdf.location[0] - 2400, bsdf.location[1] + 600) if bsdf else (-2400, 600)
+        info.location = (x, y)
+        rnd = info.outputs["Fac"]
+        for n in list(nt.nodes):
+            if (n.bl_idname == "ShaderNodeGroup" and n.node_tree and n.node_tree.name.startswith(weathering.PREFIX)
+                    and "Seed" in n.inputs and not n.inputs["Seed"].is_linked):
+                m = nt.nodes.new("ShaderNodeMath")
+                m.operation = "MULTIPLY_ADD"
+                m[VARY_TAG] = 1
+                m.location = (n.location[0] - 180, n.location[1] - 260)
+                m.hide = True
+                nt.links.new(rnd, m.inputs[0])
+                m.inputs[1].default_value = 997.0 * amount
+                m.inputs[2].default_value = n.inputs["Seed"].default_value
+                nt.links.new(m.outputs[0], n.inputs["Seed"])
+                count += 1
+            elif n.bl_idname == "ShaderNodeMapping" and not n.inputs["Location"].is_linked and any(
+                    l.to_node.bl_idname == "ShaderNodeTexImage" and l.to_node.projection == "BOX"
+                    for l in n.outputs[0].links):
+                v = nt.nodes.new("ShaderNodeVectorMath")
+                v.operation = "MULTIPLY_ADD"
+                v[VARY_TAG] = 1
+                v.location = (n.location[0] - 180, n.location[1] - 260)
+                v.hide = True
+                nt.links.new(rnd, v.inputs[0])
+                v.inputs[1].default_value = (37.1 * amount, 17.3 * amount, 53.7 * amount)
+                v.inputs[2].default_value = tuple(n.inputs["Location"].default_value)
+                nt.links.new(v.outputs[0], n.inputs["Location"])
+                count += 1
+        if not count:
+            nt.nodes.remove(info)
+    return count
+
+
+def varies_per_object(obj):
+    return any(n.get(VARY_TAG) for s in obj.material_slots if s.material and s.material.node_tree
+               for n in s.material.node_tree.nodes)

@@ -55,6 +55,9 @@ def draw_layers(layout, context):
     col.operator("grit.add_panels", icon="MESH_GRID")
     col.operator("grit.add_engraving", icon="FONTPREVIEW")
     s = context.scene.grit
+    row = layout.row(align=True)
+    row.operator("grit.vary_per_object", icon="MOD_ARRAY").enable = True
+    row.operator("grit.vary_per_object", text="", icon="X").enable = False
     box = layout.box()
     box.label(text="Weathering / Rust / Erosion", icon="BRUSH_DATA")
     box.prop(s, "weather_kind", text="")
@@ -72,31 +75,103 @@ def draw_base(layout, context):
 
 
 def draw_decals(layout, context):
+    from . import decals
     s = context.scene.grit
     o = context.active_object
     col = layout.column(align=True)
+    col.template_icon_view(s, "decal_cell", show_labels=True, scale=5.0, scale_popup=5.0)
     col.prop(s, "decal_cell", text="")
+    row = col.row(align=True)
+    row.operator("grit.import_decals", icon="FILE_FOLDER")
+    row.operator("grit.remove_library_decal", text="", icon="X")
+    col.separator()
     row = col.row(align=True)
     row.prop(s, "decal_size")
     row.prop(s, "decal_wear_through", text="Wear Thru", slider=True)
+    row = col.row(align=True)
+    row.prop(s, "decal_weather_through", text="Weather Thru", slider=True)
+    row.prop(s, "decal_self_wear", slider=True)
     col.prop(s, "decal_depth", text="Depth (0 = Auto)")
     col.separator()
     col.operator("grit.place_decal", icon="RESTRICT_SELECT_OFF")
     row = col.row(align=True)
     row.prop(s, "decal_where", text="")
     row.operator("grit.add_decal", text="Add", icon="ADD")
-    from . import decals
     if decals.is_decal(o):
         tgt = decals.decal_target(o)
+        st = o.grit_decal
         box = layout.box()
-        box.label(text=f"Decal on {tgt.name if tgt else '(missing object)'}", icon="IMAGE_RGB_ALPHA")
         row = box.row(align=True)
-        row.operator("grit.edit_decal", icon="PREFERENCES")
-        row.operator("grit.remove_decal", text="", icon="TRASH")
-    elif o is not None and o.type == "MESH":
-        n = len(decals.decals_of(o))
-        if n:
-            layout.operator("grit.remove_decal", text=f"Remove {n} Decal(s)", icon="TRASH")
+        row.label(text=o.name, icon="IMAGE_RGB_ALPHA")
+        row.prop(st, "enabled", text="", icon="HIDE_OFF" if st.enabled else "HIDE_ON", emboss=False)
+        if tgt is not None:
+            op = box.operator("grit.decal_select", text=f"On: {tgt.name}", icon="MESH_DATA")
+            op.decal, op.parent = o.name, True
+        c = box.column(align=True)
+        c.prop(st, "opacity", slider=True)
+        c.prop(st, "color_mix", slider=True)
+        c = box.column(align=True)
+        c.label(text="Wear and Tear", icon="BRUSH_DATA")
+        c.prop(st, "wear_through", slider=True)
+        c.prop(st, "weather_through", slider=True)
+        c.prop(st, "self_wear", slider=True)
+        c.prop(st, "scratches", slider=True)
+        c.prop(st, "fade", slider=True)
+        c.prop(st, "wear_scale")
+        c = box.column(align=True)
+        c.prop(st, "normal_strength")
+        c.prop(st, "height_strength")
+        c.prop(st, "roughness", slider=True)
+        c.prop(st, "metallic", slider=True)
+        row = box.row(align=True)
+        row.prop(st, "tint", text="")
+        row.prop(st, "tint_amount", slider=True)
+        row = box.row(align=True)
+        row.prop(st, "flip_u", toggle=True)
+        row.prop(st, "flip_v", toggle=True)
+        row.operator("grit.decal_transform", text="", icon="LOOP_BACK").action = "ROT_CCW"
+        row.operator("grit.decal_transform", text="", icon="LOOP_FORWARDS").action = "ROT_CW"
+        row = box.row(align=True)
+        row.operator("grit.decal_transform", text="Snap to Surface", icon="SNAP_FACE").action = "SNAP"
+        row.operator("grit.decal_duplicate", text="Duplicate", icon="DUPLICATE")
+        row = box.row(align=True)
+        row.operator("grit.decal_replace", text="Use Library Image", icon="FILE_REFRESH")
+        row = box.row(align=True)
+        row.operator("grit.decal_order", text="To Top", icon="TRIA_UP_BAR").direction = "FRONT"
+        row.operator("grit.decal_order", text="", icon="TRIA_UP").direction = "UP"
+        row.operator("grit.decal_order", text="", icon="TRIA_DOWN").direction = "DOWN"
+        row.operator("grit.decal_order", text="To Bottom", icon="TRIA_DOWN_BAR").direction = "BACK"
+        box.operator("grit.remove_decal", icon="TRASH")
+        o = tgt
+    if o is not None and o.type == "MESH":
+        stack = decals.stack_order(o)
+        if stack:
+            box = layout.box()
+            box.label(text=f"{len(stack)} decal(s) on {o.name}, top first", icon="RENDERLAYERS")
+            for e in reversed(stack):
+                row = box.row(align=True)
+                st = e.grit_decal
+                row.prop(st, "enabled", text="", icon="HIDE_OFF" if st.enabled else "HIDE_ON", emboss=False)
+                row.operator("grit.decal_select", text=e.name.replace("Grit Decal ", ""),
+                             emboss=e == context.active_object).decal = e.name
+                op = row.operator("grit.decal_order", text="", icon="TRIA_UP")
+                op.decal, op.direction = e.name, "UP"
+                op = row.operator("grit.decal_order", text="", icon="TRIA_DOWN")
+                op.decal, op.direction = e.name, "DOWN"
+                row.operator("grit.remove_decal", text="", icon="X").decal = e.name
+            row = box.row(align=True)
+            row.operator("grit.decal_transform", text="Snap All", icon="SNAP_FACE").action = "SNAP_ALL"
+            if context.active_object == o:
+                row.operator("grit.remove_decal", text="Remove All", icon="TRASH")
+
+
+def draw_about(layout, context):
+    from . import AUTHOR, HOME
+    col = layout.column(align=True)
+    col.label(text=f"Grit {_version()}", icon="INFO")
+    col.label(text=f"Author: {AUTHOR}")
+    col.label(text="License: GPL-3.0-or-later")
+    col.operator("wm.url_open", text="Website and bug reports", icon="URL").url = HOME
 
 
 def draw_geometry(layout, context):
@@ -116,6 +191,10 @@ def draw_trims(layout, context):
     s = context.scene.grit
     col = layout.column(align=True)
     col.prop(s, "trim_kind", text="")
+    row = col.row(align=True)
+    row.prop(s, "trim_wear", slider=True)
+    row.prop(s, "trim_dirt", slider=True)
+    row.prop(s, "trim_rust", slider=True)
     col.operator("grit.add_trim_material", icon="MATERIAL")
     col.operator("grit.add_pipe_run", icon="CURVE_PATH")
     col.separator()
@@ -137,6 +216,7 @@ def draw_bake(layout, context):
     col.prop(s, "bake_trim_safe_margin")
     col.prop(s, "bake_fill_gaps")
     col.prop(s, "bake_uv_mode")
+    col.prop(s, "uv_seam_mode")
     row = col.row(align=True)
     row.operator("grit.check_uvs", icon="UV")
     row.operator("grit.game_uv", icon="UV_DATA")
@@ -150,16 +230,28 @@ def draw_bake(layout, context):
     else:
         col.prop(s, "bake_uv_map", text="UV")
     grid = col.grid_flow(columns=2, align=True)
-    for m in ("base_color", "roughness", "metallic", "normal", "ao", "height", "emission"):
+    for m in ("base_color", "roughness", "metallic", "normal", "ao", "height", "emission", "opacity", "id",
+              "masks"):
         grid.prop(s, "bake_" + m, toggle=True)
     col.prop(s, "bake_pack_orm")
     col.prop(s, "bake_directx_normal")
+    col.prop(s, "bake_normal_16bit")
     col.prop(s, "bake_engine")
+    col.prop(s, "bake_scope")
+    shared = s.bake_scope == "SELECTED"
+    if shared:
+        col.prop(s, "bake_set_name")
     sub = col.column()
-    sub.active = not s.bake_game_asset
+    sub.active = not (s.bake_game_asset or shared)
     sub.prop(s, "bake_make_material")
-    col.prop(s, "bake_game_asset")
-    col.operator("grit.bake_pbr", icon="RENDER_STILL")
+    sub = col.column()
+    sub.active = not shared                      # a shared set always makes the copies
+    sub.prop(s, "bake_game_asset")
+    sub = col.column()
+    sub.active = s.bake_game_asset or shared
+    sub.prop(s, "bake_vertex_masks")
+    col.operator("grit.bake_pbr", icon="RENDER_STILL",
+                 text="Bake Shared Texture Set" if shared else "Bake PBR Maps")
 
 
 def draw_image(layout, context):
@@ -174,7 +266,7 @@ SECTIONS = (("Grit", draw_main, None), ("Base Materials", draw_base, "DEFAULT_CL
             ("Layers", draw_layers, "DEFAULT_CLOSED"), ("Decals", draw_decals, "DEFAULT_CLOSED"),
             ("Geometry", draw_geometry, "DEFAULT_CLOSED"), ("Trims & Pipes", draw_trims, "DEFAULT_CLOSED"),
             ("Bake & Export", draw_bake, "DEFAULT_CLOSED"),
-            ("Image Tools", draw_image, "DEFAULT_CLOSED"))
+            ("Image Tools", draw_image, "DEFAULT_CLOSED"), ("About", draw_about, "DEFAULT_CLOSED"))
 
 
 def _make_panels():

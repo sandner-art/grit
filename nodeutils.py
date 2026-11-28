@@ -5,7 +5,7 @@ interface creation, enum fallbacks)."""
 
 import bpy
 
-GROUP_VERSION = 8  # bump to force rebuilding node groups created by older add-on versions
+GROUP_VERSION = 10  # bump to force rebuilding node groups created by older add-on versions
 
 
 def _usable(s):

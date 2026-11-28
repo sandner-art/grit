@@ -4,7 +4,7 @@ import os
 import bpy
 from bpy.props import (BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty)
 from . import materials, geo_groups as gg, shader_groups as sg, bake, seamless, library, weathering, trim, uvtools
-from . import decals, base_materials
+from . import decals, decal_lib, base_materials
 
 
 def _mesh_obj(context):
@@ -220,10 +220,31 @@ class GRIT_OT_add_greebles(bpy.types.Operator):
 
 
 class GRIT_OT_bake_pbr(bpy.types.Operator):
-    """Bake the active object's material to PBR maps (Cycles) and pack an ORM texture"""
+    """Bake the active object's materials to PBR maps (Cycles), or all selected objects into one shared set"""
     bl_idname = "grit.bake_pbr"
     bl_label = "Bake PBR Maps"
     bl_options = {"REGISTER"}
+
+    def _bake_selected(self, context, maps, note):
+        s = context.scene.grit
+        objs = [o for o in context.selected_objects if o.type in {"MESH", "CURVE"} and not o.get("grit_game_asset")]
+        if len(objs) < 2:
+            self.report({"ERROR"}, "Grit: select two or more objects for a shared texture set")
+            return {"CANCELLED"}
+        try:
+            res = bake.bake_set(objs, s.bake_output, s.bake_set_name or "Set", int(s.bake_resolution),
+                                s.bake_samples, s.bake_margin, maps, s.bake_pack_orm, s.bake_directx_normal,
+                                report=note, fill_gaps=s.bake_fill_gaps, engine=s.bake_engine,
+                                normal_16bit=s.bake_normal_16bit, vertex_masks=s.bake_vertex_masks,
+                                seam_mode=s.uv_seam_mode)
+        except RuntimeError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        n = sum(1 for v in res.values() if isinstance(v, str) and v.endswith(".png"))
+        d = res.get("texel_density")
+        self.report({"INFO"}, f"Grit: {len(res['game_assets'])} objects baked into one set of {n} maps"
+                              + (f" at {d:.0f} px/m" if d else "") + f" ({bpy.path.abspath(s.bake_output)})")
+        return {"FINISHED"}
 
     @classmethod
     def poll(cls, context):
@@ -244,6 +265,8 @@ class GRIT_OT_bake_pbr(bpy.types.Operator):
         def note(m):
             print("[grit]", m)
             msgs.append(m)
+        if s.bake_scope == "SELECTED":
+            return self._bake_selected(context, maps, note)
         # the UV name is a scene setting (Game UV sets it to 'UVGame'), but layers belong to objects: an object
         # without that layer bakes into its active render UV instead of failing
         uv_pick = s.bake_uv_map or None
@@ -260,7 +283,9 @@ class GRIT_OT_bake_pbr(bpy.types.Operator):
                                 report=note,
                                 uv_map=uv_pick, trim_safe_margin=s.bake_trim_safe_margin,
                                 uv_mode=s.bake_uv_mode, fill_gaps=s.bake_fill_gaps,
-                                engine=s.bake_engine, game_asset=s.bake_game_asset)
+                                engine=s.bake_engine, game_asset=s.bake_game_asset,
+                                normal_16bit=s.bake_normal_16bit, vertex_masks=s.bake_vertex_masks,
+                                seam_mode=s.uv_seam_mode)
         except RuntimeError as e:
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
@@ -465,7 +490,8 @@ class GRIT_OT_add_trim_material(bpy.types.Operator):
         return self.execute(context)
 
     def execute(self, context):
-        mat = trim.trim_material(self.kind, int(self.resolution))
+        s = context.scene.grit
+        mat = trim.trim_material(self.kind, int(self.resolution), wear=s.trim_wear, dirt=s.trim_dirt, rust=s.trim_rust)
         o = context.active_object
         if o and o.type == "MESH":
             if o.material_slots:
@@ -496,7 +522,8 @@ class GRIT_OT_export_trim(bpy.types.Operator):
         if s.trim_output.startswith("//") and not bpy.data.filepath:
             self.report({"ERROR"}, "Save the .blend first or choose an absolute output folder")
             return {"CANCELLED"}
-        paths = trim.export_trim(self.kind, s.trim_output, int(self.resolution))
+        paths = trim.export_trim(self.kind, s.trim_output, int(self.resolution), wear=s.trim_wear, dirt=s.trim_dirt,
+                                 rust=s.trim_rust)
         self.report({"INFO"}, f"Grit: trim sheet ({len(paths) - 1} maps) -> {bpy.path.abspath(s.trim_output)}")
         return {"FINISHED"}
 
@@ -528,8 +555,10 @@ class GRIT_OT_add_pipe_run(bpy.types.Operator):
         me = bpy.data.meshes.new("Grit Pipe Run")
         obj = bpy.data.objects.new("Grit Pipe Run", me)
         context.collection.objects.link(obj)
-        pmat = trim.trim_material(self.pipe_trim, 512)
-        cmat = pmat if self.clamp_trim == self.pipe_trim else trim.trim_material(self.clamp_trim, 512)
+        ts = context.scene.grit
+        worn = dict(wear=ts.trim_wear, dirt=ts.trim_dirt, rust=ts.trim_rust)
+        pmat = trim.trim_material(self.pipe_trim, 512, **worn)
+        cmat = pmat if self.clamp_trim == self.pipe_trim else trim.trim_material(self.clamp_trim, 512, **worn)
         me.materials.append(pmat)
         if cmat is not pmat:
             me.materials.append(cmat)
@@ -569,7 +598,7 @@ relax curved charts with a real unwrap, average texel density, pack with rotatio
         s = context.scene.grit
         try:
             q = uvtools.game_unwrap(o, uvtools.GAME_UV, int(s.bake_resolution), s.uv_margin_px, self.angle_limit,
-                                    self.relax_above)
+                                    self.relax_above, seam_mode=s.uv_seam_mode)
         except RuntimeError as e:
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
@@ -602,9 +631,26 @@ class GRIT_OT_check_uvs(bpy.types.Operator):
             return {"FINISHED"}
         s = context.scene.grit
         res = int(s.bake_resolution)
-        for l in me.uv_layers:
-            q = uvtools.uv_quality(me, l.name)
-            d = uvtools.texel_density(me, l.name, res, o.matrix_world, context.scene.unit_settings.scale_length)
+        names = [l.name for l in me.uv_layers]
+        # The exact overlap test runs in Edit Mode on a throw-away copy of the evaluated mesh. Edit Mode
+        # re-allocates mesh data, so nothing read from a mesh before this point is used after it.
+        pm = bpy.data.meshes.new_from_object(o.evaluated_get(context.evaluated_depsgraph_get()),
+                                             preserve_all_data_layers=True,
+                                             depsgraph=context.evaluated_depsgraph_get())
+        probe = bpy.data.objects.new("__grit_uv_probe", pm)
+        context.scene.collection.objects.link(probe)
+        try:
+            overlaps = {n: uvtools.overlapping_faces(probe, n) for n in names}
+        finally:
+            bpy.data.objects.remove(probe)
+            bpy.data.meshes.remove(pm)
+        me = o.evaluated_get(context.evaluated_depsgraph_get()).data
+        for name in names:
+            q = uvtools.uv_quality(me, name)
+            n = overlaps.get(name)
+            if q is not None and n is not None and not q["out_of_01"]:
+                q["overlap_faces"], q["overlap"] = n, bool(q["overlap"] or n > 0)
+            d = uvtools.texel_density(me, name, res, o.matrix_world, context.scene.unit_settings.scale_length)
             dens = ""
             if d:
                 want = uvtools.resolution_for_density(d, res, s.texel_target)
@@ -612,7 +658,7 @@ class GRIT_OT_check_uvs(bpy.types.Operator):
                 if want and want != res:
                     dens += f" ({want} px gives {s.texel_target:.0f} px/m)"
             self.report({"WARNING"} if uvtools.needs_unwrap(q) else {"INFO"},
-                        f"UV '{l.name}': {uvtools.describe(q)}{dens}")
+                        f"UV '{name}': {uvtools.describe(q)}{dens}")
         return {"FINISHED"}
 
 
@@ -671,9 +717,12 @@ class GRIT_OT_guess_wear_roles(bpy.types.Operator):
 
 class _DecalProps:
     source: EnumProperty(name="Source", default="ATLAS", items=[
-        ("ATLAS", "Atlas", "A cell of the bundled sample atlas (or another atlas json)"),
-        ("IMAGE", "Images", "Your own colour (+alpha) / normal / height / roughness images")])
+        ("ATLAS", "Library", "A decal from the library: bundled, your decal folder, or imported into this file"),
+        ("IMAGE", "Image Files", "Colour (+alpha) / normal / height / roughness image files, used once")])
     cell: EnumProperty(name="Decal", items=decals.cell_items)
+    alpha_mode: EnumProperty(name="Alpha From", default="AUTO", items=decal_lib.ALPHA_MODES,
+                             description="Image Files: where the decal is when the image has no alpha channel")
+    alpha_image: StringProperty(name="Alpha / Mask", subtype="FILE_PATH")
     atlas: StringProperty(name="Atlas JSON", subtype="FILE_PATH", default="",
                           description="Other atlas description (empty = bundled sample atlas)")
     color_image: StringProperty(name="Color + Alpha", subtype="FILE_PATH")
@@ -684,12 +733,18 @@ class _DecalProps:
                                         description="Images: u0 v0 u1 v1 of the region to use")
     size: FloatProperty(name="Size", default=0.4, min=0.0001, max=1000.0, subtype="DISTANCE")
     depth: FloatProperty(name="Depth", default=0.0, min=0.0, max=1000.0, subtype="DISTANCE",
-                         description="Reach above and below the surface. 0 = automatic (size / 4, shortened to "
-                                     "stop before an inner wall)")
+                         description="Reach above and below the surface. 0 = automatic (size / 4, more on curved "
+                                     "surfaces, shortened to stop before an inner wall)")
     rotation: FloatProperty(name="Rotation", default=0.0, subtype="ANGLE")
     opacity: FloatProperty(name="Opacity", default=1.0, min=0.0, max=1.0)
     wear_through: FloatProperty(name="Wear Through", default=0.0, min=0.0, max=1.0,
                                 description="0: decal stays pristine on top of the wear; 1: edge-wear chips cut it")
+    weather_through: FloatProperty(name="Weather Through", default=0.0, min=0.0, max=1.0,
+                                   description="The material's weathering layers and grime show through the decal")
+    self_wear: FloatProperty(name="Flaking", default=0.0, min=0.0, max=1.0,
+                             description="The decal itself flakes off in patches")
+    scratches: FloatProperty(name="Scratches", default=0.0, min=0.0, max=1.0)
+    fade: FloatProperty(name="Fade", default=0.0, min=0.0, max=1.0)
     normal_strength: FloatProperty(name="Normal Strength", default=1.0, min=0.0, max=4.0)
     height_strength: FloatProperty(name="Height Strength", default=1.0, min=0.0, max=10.0)
     material_scope: EnumProperty(name="Materials", default="ALL", items=[
@@ -701,16 +756,21 @@ class _DecalProps:
         self.size = s.decal_size
         self.depth = s.decal_depth
         self.wear_through = s.decal_wear_through
+        self.weather_through = s.decal_weather_through
+        self.self_wear = s.decal_self_wear
 
     def _kwargs(self):
         kw = dict(size=self.size, rotation=self.rotation, depth=(self.depth or None),
                   materials=self.material_scope, opacity=self.opacity,
                   wear_through=self.wear_through, normal_strength=self.normal_strength,
-                  height_strength=self.height_strength)
+                  height_strength=self.height_strength, weather_through=self.weather_through,
+                  self_wear=self.self_wear, scratches=self.scratches, fade=self.fade)
         if self.source == "IMAGE":
-            kw["images"] = {"color": self.color_image, "normal": self.normal_image or None,
-                            "height": self.height_image or None, "roughness": self.roughness_image or None}
+            kw["images"] = {"color": self.color_image or None, "normal": self.normal_image or None,
+                            "height": self.height_image or None, "roughness": self.roughness_image or None,
+                            "alpha": self.alpha_image or None}
             kw["rect"] = tuple(self.rect)
+            kw["alpha_mode"] = self.alpha_mode
         else:
             kw["cell"] = self.cell
             if self.atlas:
@@ -739,8 +799,9 @@ class GRIT_OT_add_decal(_DecalProps, bpy.types.Operator):
         return self.execute(context)
 
     def execute(self, context):
-        if self.source == "IMAGE" and not self.color_image:
-            self.report({"ERROR"}, "Pick a colour image")
+        if self.source == "IMAGE" and not (self.color_image or self.normal_image or self.height_image
+                                           or self.alpha_image):
+            self.report({"ERROR"}, "Pick at least one image (colour, alpha, normal or height)")
             return {"CANCELLED"}
         o = context.active_object
         emp = decals.place_at(o, self.where, **self._kwargs())
@@ -770,7 +831,8 @@ class GRIT_OT_place_decal(_DecalProps, bpy.types.Operator):
         if self.hit is None:
             return
         loc, nrm = self.hit
-        depth = self.depth or decals.fit_depth(self.target, loc, nrm, self.size * 0.25)
+        depth = self.depth or decals.fit_box_depth(
+            self.target, decals.decal_matrix(loc, nrm, self.size, self.rotation, self.aspect), self.size * 0.25)
         self.emp.matrix_world = decals.decal_matrix(loc, nrm, self.size, self.rotation, self.aspect, depth)
 
     def _raycast(self, context, event):
@@ -801,7 +863,18 @@ class GRIT_OT_place_decal(_DecalProps, bpy.types.Operator):
 
     def _header(self, context):
         context.area.header_text_set(f"Decal: size {self.size:.3f}  rot {math.degrees(self.rotation):.0f}°  |  "
-                                     "LMB place, Shift+LMB place + next, Wheel scale, Ctrl+Wheel rotate, Esc/RMB cancel")
+                                     "LMB place, Shift+LMB place + next, Wheel scale, Ctrl+Wheel rotate, "
+                                     "Left/Right other decal, F flip, Esc/RMB cancel")
+
+    def _cycle(self, context, step):
+        ids = [e["id"] for e in decal_lib.entries()]
+        if self.source != "ATLAS" or not ids:
+            return
+        self.cell = ids[(ids.index(self.cell) + step) % len(ids)] if self.cell in ids else ids[0]
+        context.scene.grit.decal_cell = self.cell
+        decals.replace_source(self.emp, self.cell)
+        self.aspect = self.emp.scale[0] / max(self.emp.scale[1], 1e-9)
+        self._update()
 
     def modal(self, context, event):
         if event.type in {"MIDDLEMOUSE", "TRACKPADPAN", "TRACKPADZOOM", "NUMPAD_1", "NUMPAD_3", "NUMPAD_7",
@@ -818,6 +891,10 @@ class GRIT_OT_place_decal(_DecalProps, bpy.types.Operator):
                 self.size *= 1.1 if up else 1 / 1.1
             self._update()
             self._header(context)
+        elif event.type in {"LEFT_ARROW", "RIGHT_ARROW"} and event.value == "PRESS":
+            self._cycle(context, 1 if event.type == "RIGHT_ARROW" else -1)
+        elif event.type == "F" and event.value == "PRESS":
+            self.emp.grit_decal.flip_u = not self.emp.grit_decal.flip_u
         elif event.type in {"LEFTMOUSE", "RET", "NUMPAD_ENTER"} and event.value == "PRESS":
             if self.hit is None:
                 return {"RUNNING_MODAL"}
@@ -840,11 +917,46 @@ class GRIT_OT_place_decal(_DecalProps, bpy.types.Operator):
         return {"FINISHED"} if emp else {"CANCELLED"}
 
 
+class GRIT_OT_vary_per_object(bpy.types.Operator):
+    """Make the selected objects look different although they share materials: every weathering layer and
+    imperfection map is shifted by the object's own seed. Run it again after duplicating objects (copies inherit
+    the seed), or with Enable off to remove it"""
+    bl_idname = "grit.vary_per_object"
+    bl_label = "Vary per Object"
+    bl_options = {"REGISTER", "UNDO"}
+    enable: BoolProperty(name="Enable", default=True)
+    amount: FloatProperty(name="Amount", default=1.0, min=0.0, max=10.0)
+
+    @classmethod
+    def poll(cls, context):
+        return _mesh_obj(context) is not None
+
+    def execute(self, context):
+        objs = [o for o in context.selected_objects if o.type == "MESH"] or [context.active_object]
+        if context.active_object not in objs:
+            objs.append(context.active_object)
+        n = 0
+        for o in objs:
+            n = max(n, materials.vary_per_object(o, self.enable, self.amount))
+        if self.enable:
+            materials.reseed(objs)
+        self.report({"INFO"}, f"Grit: {n} layer(s) vary on {len(objs)} object(s)" if self.enable
+                    else "Grit: variation removed")
+        return {"FINISHED"}
+
+
+def _decal_from(op, context):
+    """The decal an operator acts on: the one named in op.decal (panel list buttons), else the active Empty."""
+    o = bpy.data.objects.get(getattr(op, "decal", "") or "") or context.active_object
+    return o if decals.is_decal(o) else None
+
+
 class GRIT_OT_remove_decal(bpy.types.Operator):
     """Remove the active decal Empty (or, with a mesh active, all of its Grit decals) and restore the materials"""
     bl_idname = "grit.remove_decal"
     bl_label = "Remove Decal"
     bl_options = {"REGISTER", "UNDO"}
+    decal: StringProperty(name="Decal", default="", options={"SKIP_SAVE"})
 
     @classmethod
     def poll(cls, context):
@@ -853,7 +965,8 @@ class GRIT_OT_remove_decal(bpy.types.Operator):
 
     def execute(self, context):
         o = context.active_object
-        targets = [o] if decals.is_decal(o) else decals.decals_of(o)
+        one = _decal_from(self, context)
+        targets = [one] if one is not None else decals.decals_of(o)
         n = len(targets)
         for e in targets:
             decals.remove_decal(e)
@@ -862,7 +975,8 @@ class GRIT_OT_remove_decal(bpy.types.Operator):
 
 
 class GRIT_OT_edit_decal(bpy.types.Operator):
-    """Change the active decal's blend settings in every material it is projected on"""
+    """Change the active decal's blend settings in every material it is projected on (the panel sliders do the
+    same, live)"""
     bl_idname = "grit.edit_decal"
     bl_label = "Decal Settings"
     bl_options = {"REGISTER", "UNDO"}
@@ -888,10 +1002,198 @@ class GRIT_OT_edit_decal(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class GRIT_OT_import_decals(bpy.types.Operator):
+    """Add your own images to this file's decal library. Files that share a name are one decal (sign.png,
+    sign_normal.png, sign_height.png, sign_roughness.png, sign_alpha.png); an image without alpha can be used as a
+    mask; a sheet can be cut into a grid of decals"""
+    bl_idname = "grit.import_decals"
+    bl_label = "Import Decals"
+    bl_options = {"REGISTER", "UNDO"}
+    files: bpy.props.CollectionProperty(type=bpy.types.OperatorFileListElement, options={"HIDDEN", "SKIP_SAVE"})
+    directory: StringProperty(subtype="DIR_PATH", options={"HIDDEN", "SKIP_SAVE"})
+    filepath: StringProperty(subtype="FILE_PATH", options={"HIDDEN", "SKIP_SAVE"})
+    filter_image: BoolProperty(default=True, options={"HIDDEN"})
+    filter_folder: BoolProperty(default=True, options={"HIDDEN"})
+    alpha_mode: EnumProperty(name="Alpha From", default="AUTO", items=decal_lib.ALPHA_MODES)
+    columns: IntProperty(name="Grid Columns", default=1, min=1, max=32,
+                         description="More than 1: the image is a sheet with this many decals per row")
+    rows: IntProperty(name="Grid Rows", default=1, min=1, max=32)
+    crop: BoolProperty(name="Crop to Content", default=True,
+                       description="Leave out the empty border around each decal")
+    pack: BoolProperty(name="Pack into .blend", default=True,
+                       description="Store the images in the file, so the decals travel with it")
+
+    def invoke(self, context, event):
+        self.alpha_mode = context.scene.grit.decal_import_alpha
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        paths = [os.path.join(self.directory, f.name) for f in self.files if f.name]
+        if not paths and self.filepath:
+            paths = [self.filepath]
+        ids = decal_lib.import_images(paths, self.alpha_mode, self.columns, self.rows, self.crop, self.pack)
+        if not ids:
+            self.report({"ERROR"}, "Grit: no image files picked")
+            return {"CANCELLED"}
+        try:
+            context.scene.grit.decal_cell = ids[0]
+        except TypeError:
+            pass
+        self.report({"INFO"}, f"Grit: {len(ids)} decal(s) added to the library")
+        return {"FINISHED"}
+
+
+class GRIT_OT_remove_library_decal(bpy.types.Operator):
+    """Take the chosen decal out of this file's library (decals already placed keep their image). Bundled decals
+    and decals from the decal folder cannot be removed here"""
+    bl_idname = "grit.remove_library_decal"
+    bl_label = "Remove from Library"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return str(context.scene.grit.decal_cell).startswith("img:")
+
+    def execute(self, context):
+        key = context.scene.grit.decal_cell
+        if not decal_lib.remove(key):
+            self.report({"WARNING"}, "Grit: only decals imported into this file can be removed")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Grit: '{key}' removed from the library")
+        return {"FINISHED"}
+
+
+class GRIT_OT_decal_replace(bpy.types.Operator):
+    """Swap the decal's image for the one chosen in the library. Position, size, settings and stacking stay"""
+    bl_idname = "grit.decal_replace"
+    bl_label = "Replace Image"
+    bl_options = {"REGISTER", "UNDO"}
+    decal: StringProperty(name="Decal", default="", options={"SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return context.active_object is not None
+
+    def execute(self, context):
+        emp = _decal_from(self, context)
+        if emp is None or not decals.replace_source(emp, context.scene.grit.decal_cell):
+            self.report({"ERROR"}, "Grit: select a decal Empty")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class GRIT_OT_decal_duplicate(bpy.types.Operator):
+    """Make a copy of the decal next to it, with the same image and settings"""
+    bl_idname = "grit.decal_duplicate"
+    bl_label = "Duplicate Decal"
+    bl_options = {"REGISTER", "UNDO"}
+    decal: StringProperty(name="Decal", default="", options={"SKIP_SAVE"})
+
+    @classmethod
+    def poll(cls, context):
+        return context.active_object is not None
+
+    def execute(self, context):
+        emp = _decal_from(self, context)
+        if emp is None:
+            self.report({"ERROR"}, "Grit: select a decal Empty")
+            return {"CANCELLED"}
+        new = decals.duplicate_decal(emp)
+        for o in context.selected_objects:
+            o.select_set(False)
+        new.select_set(True)
+        context.view_layer.objects.active = new
+        return {"FINISHED"}
+
+
+class GRIT_OT_decal_transform(bpy.types.Operator):
+    """Turn the decal by 90 degrees, or put it back onto the surface after moving it or editing the mesh"""
+    bl_idname = "grit.decal_transform"
+    bl_label = "Decal Transform"
+    bl_options = {"REGISTER", "UNDO"}
+    decal: StringProperty(name="Decal", default="", options={"SKIP_SAVE"})
+    action: EnumProperty(name="Action", default="SNAP", items=[
+        ("ROT_CW", "Rotate 90° Right", ""), ("ROT_CCW", "Rotate 90° Left", ""),
+        ("SNAP", "Snap to Surface", "Move onto the closest surface point and align with it"),
+        ("SNAP_ALL", "Snap All to Surface", "Snap every decal of the active object")])
+
+    @classmethod
+    def poll(cls, context):
+        return context.active_object is not None
+
+    def execute(self, context):
+        if self.action == "SNAP_ALL":
+            o = context.active_object
+            target = decals.decal_target(o) if decals.is_decal(o) else o
+            n = sum(1 for e in decals.decals_of(target) if decals.snap_to_surface(e))
+            self.report({"INFO"}, f"Grit: {n} decal(s) snapped")
+            return {"FINISHED"}
+        emp = _decal_from(self, context)
+        if emp is None:
+            self.report({"ERROR"}, "Grit: select a decal Empty")
+            return {"CANCELLED"}
+        if self.action == "SNAP":
+            decals.snap_to_surface(emp)
+        else:
+            decals.rotate_decal(emp, math.radians(-90.0 if self.action == "ROT_CW" else 90.0))
+        return {"FINISHED"}
+
+
+class GRIT_OT_decal_order(bpy.types.Operator):
+    """Change which decal is on top where decals overlap"""
+    bl_idname = "grit.decal_order"
+    bl_label = "Decal Order"
+    bl_options = {"REGISTER", "UNDO"}
+    decal: StringProperty(name="Decal", default="", options={"SKIP_SAVE"})
+    direction: EnumProperty(name="Move", default="FRONT", items=[
+        ("UP", "Up", "One step towards the top"), ("DOWN", "Down", "One step towards the bottom"),
+        ("FRONT", "To Top", "Above every other decal"), ("BACK", "To Bottom", "Below every other decal")])
+
+    @classmethod
+    def poll(cls, context):
+        return context.active_object is not None
+
+    def execute(self, context):
+        emp = _decal_from(self, context)
+        if emp is None:
+            self.report({"ERROR"}, "Grit: select a decal Empty")
+            return {"CANCELLED"}
+        decals.move_in_stack(emp, self.direction)
+        return {"FINISHED"}
+
+
+class GRIT_OT_decal_select(bpy.types.Operator):
+    """Select this decal's Empty (to move, rotate or scale it, or change its settings)"""
+    bl_idname = "grit.decal_select"
+    bl_label = "Select Decal"
+    bl_options = {"REGISTER", "UNDO"}
+    decal: StringProperty(name="Decal", default="", options={"SKIP_SAVE"})
+    parent: BoolProperty(name="Select Object", default=False, options={"SKIP_SAVE"},
+                         description="Select the object the decal is on instead")
+
+    def execute(self, context):
+        o = bpy.data.objects.get(self.decal)
+        if o is not None and self.parent:
+            o = decals.decal_target(o)
+        if o is None:
+            return {"CANCELLED"}
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        for x in context.selected_objects:
+            x.select_set(False)
+        o.hide_set(False)
+        o.select_set(True)
+        context.view_layer.objects.active = o
+        return {"FINISHED"}
+
+
 classes = (GRIT_OT_apply_hard_surface, GRIT_OT_add_imperfection, GRIT_OT_add_edge_wear, GRIT_OT_add_panels,
            GRIT_OT_add_engraving, GRIT_OT_add_edge_attribute, GRIT_OT_add_greebles, GRIT_OT_bake_pbr,
            GRIT_OT_make_seamless, GRIT_OT_rebuild_groups, GRIT_OT_add_weathering, GRIT_OT_add_edge_distance,
            GRIT_OT_add_streaks, GRIT_OT_add_erode, GRIT_OT_add_panel_cells, GRIT_OT_add_trim_material, GRIT_OT_export_trim,
            GRIT_OT_add_pipe_run, GRIT_OT_game_uv, GRIT_OT_check_uvs,
            GRIT_OT_apply_base_material, GRIT_OT_guess_wear_roles, GRIT_OT_add_decal, GRIT_OT_place_decal,
-           GRIT_OT_remove_decal, GRIT_OT_edit_decal)
+           GRIT_OT_remove_decal, GRIT_OT_edit_decal, GRIT_OT_import_decals, GRIT_OT_remove_library_decal,
+           GRIT_OT_decal_replace, GRIT_OT_decal_duplicate, GRIT_OT_decal_transform, GRIT_OT_decal_order,
+           GRIT_OT_decal_select, GRIT_OT_vary_per_object)

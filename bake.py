@@ -10,25 +10,29 @@ from .nodeutils import find_principled, sock
 from . import uvtools
 
 MAPS = ("base_color", "roughness", "metallic", "normal", "ao", "height")
-OPTIONAL_MAPS = ("emission",)   # v0.3: baked only when asked for (maps=MAPS + ("emission",))
+# baked only when asked for (maps=MAPS + ("emission",)). v0.6: opacity = the BSDF's Alpha; id = one flat colour per
+# material; masks = R edge wear (chipped paint), G grime / dirt / weathering, B decals
+OPTIONAL_MAPS = ("emission", "opacity", "id", "masks")
+VERTEX_MASK_ATTR = "GritMask"
 
 # v0.5: engine texture sets, written to a sub-folder next to the generic maps. "copy": generic map -> file suffix;
 # "pack": suffix -> the source of each channel (R, G, B, A). "1-roughness" is smoothness, a float is a constant.
 ENGINES = {
     "UNREAL": dict(label="Unreal Engine", dir="unreal", prefix="T_",
-                   copy={"base_color": "_BC", "normal_dx": "_N", "orm": "_ORM", "emission": "_E", "height": "_H"},
+                   copy={"base_color": "_BC", "normal_dx": "_N", "orm": "_ORM", "emission": "_E", "height": "_H",
+                         "opacity": "_A", "id": "_ID", "masks": "_MASK"},
                    pack={}),
     "UNITY": dict(label="Unity URP / Built-in", dir="unity", prefix="",
                   copy={"base_color": "_BaseMap", "normal": "_Normal", "ao": "_Occlusion", "emission": "_Emission",
-                        "height": "_Height"},
+                        "height": "_Height", "opacity": "_Opacity", "id": "_ID", "masks": "_Masks"},
                   pack={"_MetallicSmoothness": ("metallic", "metallic", "metallic", "1-roughness")}),
     "UNITY_HDRP": dict(label="Unity HDRP", dir="unity_hdrp", prefix="",
                        copy={"base_color": "_BaseMap", "normal": "_Normal", "emission": "_Emission",
-                             "height": "_Height"},
+                             "height": "_Height", "opacity": "_Opacity", "id": "_ID", "masks": "_Masks"},
                        pack={"_MaskMap": ("metallic", "ao", 1.0, "1-roughness")}),
     "GODOT": dict(label="Godot / glTF", dir="godot", prefix="",
                   copy={"base_color": "_albedo", "normal": "_normal", "orm": "_orm", "emission": "_emission",
-                        "height": "_height"},
+                        "height": "_height", "opacity": "_opacity", "id": "_id", "masks": "_masks"},
                   pack={}),
 }
 GAME_COLLECTION = "Grit Game Assets"
@@ -46,7 +50,7 @@ def export_engine_set(engine, images, results, out_dir, prefix, resolution, repo
         if isinstance(src, str) and os.path.exists(src):
             out[suffix] = os.path.join(folder, base + suffix + ".png")
             shutil.copyfile(src, out[suffix])
-        elif key not in ("emission", "height"):
+        elif key not in OPTIONAL_MAPS + ("height",):
             missing.append(key)
     for suffix, channels in spec["pack"].items():
         need = {c.replace("1-", "") for c in channels if isinstance(c, str)}
@@ -73,7 +77,7 @@ def export_engine_set(engine, images, results, out_dir, prefix, resolution, repo
     return out
 
 
-def _make_game_asset(obj, tmp, results, uv_name):
+def _make_game_asset(obj, tmp, results, uv_name, material=None, material_name=None):
     """Turn the baked mesh copy into an export-ready object: modifiers applied (it is the evaluated mesh), only the
     baked UV layout left and named 'UVMap' (engines read UV channel 0), one slot with the baked image material."""
     me = tmp.data
@@ -84,15 +88,17 @@ def _make_game_asset(obj, tmp, results, uv_name):
         bpy.data.objects.remove(old)
         if old_me.users == 0:
             bpy.data.meshes.remove(old_me)
-    for m in [m for m in bpy.data.materials if m.get("grit_baked") == obj.name and m.users == 0]:
+    tag = material_name or obj.name
+    for m in [m for m in bpy.data.materials if m.get("grit_baked") == tag and m.users == 0 and m != material]:
         bpy.data.materials.remove(m)
     for n in [l.name for l in me.uv_layers if l.name != uv_name]:
         me.uv_layers.remove(me.uv_layers[n])
     me.uv_layers[0].name = "UVMap"
     me.uv_layers[0].active = True
     me.uv_layers[0].active_render = True
-    mat = build_baked_material(obj, dict(results, uv_map="UVMap"), name=f"{obj.name}_baked")
-    mat["grit_baked"] = obj.name
+    mat = material or build_baked_material(obj, dict(results, uv_map="UVMap"),
+                                           name=material_name or f"{obj.name}_baked")
+    mat["grit_baked"] = tag
     me.materials.clear()
     me.materials.append(mat)
     me.polygons.foreach_set("material_index", np.zeros(len(me.polygons), np.int32))
@@ -116,13 +122,67 @@ def _make_game_asset(obj, tmp, results, uv_name):
     return tmp
 
 
-def _emit_source(mat, key):
-    """Socket (or constant) that drives the given channel of the material's Principled BSDF."""
+def id_color(index):
+    """Flat colour of material number `index` in the ID map (golden-ratio hues: neighbours differ clearly)."""
+    import colorsys
+    r, g, b = colorsys.hsv_to_rgb((0.11 + index * 0.61803398875) % 1.0, 0.85, 1.0)
+    return (r, g, b, 1.0)
+
+
+def _mask_sources(nt):
+    """Mask outputs of the Grit layers in a material: (wear, grime, decal) lists of sockets."""
+    from .shader_groups import NG_EDGE_WEAR, NG_IMPERFECTION
+    from .decals import NG_DECAL_BLEND
+    from .weathering import PREFIX
+    wear, grime, decal = [], [], []
+    for n in nt.nodes:
+        if n.bl_idname != "ShaderNodeGroup" or n.node_tree is None or n.mute:
+            continue
+        name = n.node_tree.name
+        if name.startswith(NG_DECAL_BLEND):
+            decal.append(n.outputs["Alpha"])
+        elif name.startswith(NG_EDGE_WEAR):
+            wear.append(n.outputs["Chip Mask"])
+            grime.append(n.outputs["Grime Mask"])
+        elif (name.startswith(PREFIX) or name.startswith(NG_IMPERFECTION)) and "Mask" in n.outputs:
+            grime.append(n.outputs["Mask"])      # not every generated group: 'Grit Decal UV' has a Mask output too
+    return wear, grime, decal
+
+
+def _emit_source(mat, key, index=0, temp=None):
+    """Socket (or constant) that drives the given channel of the material's Principled BSDF. Nodes made for it
+    are appended to `temp` (the caller removes them)."""
     if key == "_coverage":
         return (1.0, 1.0, 1.0, 1.0)
+    if key == "id":
+        return id_color(index)
     bsdf, _ = find_principled(mat)
     if bsdf is None:
         return None
+    if key == "opacity":
+        return _emit_source_named(bsdf, ("Alpha",)) if bsdf.inputs.get("Alpha") is not None else 1.0
+    if key == "masks":
+        nt = mat.node_tree
+        comb = nt.nodes.new("ShaderNodeCombineXYZ")
+        temp.append(comb)
+        for i, socks in enumerate(_mask_sources(nt)):
+            cur = None
+            for sk in socks:
+                if cur is None:
+                    cur = sk
+                else:
+                    m = nt.nodes.new("ShaderNodeMath")
+                    m.operation = "MAXIMUM"
+                    temp.append(m)
+                    nt.links.new(cur, m.inputs[0])
+                    nt.links.new(sk, m.inputs[1])
+                    cur = m.outputs[0]
+            if cur is not None:
+                clamp = nt.nodes.new("ShaderNodeClamp")
+                temp.append(clamp)
+                nt.links.new(cur, clamp.inputs[0])
+                nt.links.new(clamp.outputs[0], comb.inputs[i])
+        return comb.outputs[0]
     if key == "height":
         n = bsdf.inputs["Normal"]
         if n.is_linked and n.links[0].from_node.bl_idname == "ShaderNodeBump":
@@ -158,12 +218,13 @@ class _EmitRewire:
         self.mats, self.key, self.saved = mats, key, []
 
     def __enter__(self):
-        for mat in self.mats:
+        for index, mat in enumerate(self.mats):
             nt = mat.node_tree
             bsdf, out = find_principled(mat)
             if out is None:
                 continue
-            src = _emit_source(mat, self.key)
+            temp = []
+            src = _emit_source(mat, self.key, index, temp)
             em = nt.nodes.new("ShaderNodeEmission")
             em.inputs["Strength"].default_value = 1.0
             col = em.inputs["Color"]
@@ -186,14 +247,16 @@ class _EmitRewire:
             surf = out.inputs["Surface"]
             old = surf.links[0].from_socket if surf.is_linked else None
             nt.links.new(em.outputs[0], surf)
-            self.saved.append((nt, out, old, em))
+            self.saved.append((nt, out, old, em, temp))
         return self
 
     def __exit__(self, *exc):
-        for nt, out, old, em in self.saved:
+        for nt, out, old, em, temp in self.saved:
             if old is not None:
                 nt.links.new(old, out.inputs["Surface"])
             nt.nodes.remove(em)
+            for n in temp:
+                nt.nodes.remove(n)
 
 
 def ensure_uvs(obj, report=print):
@@ -249,10 +312,10 @@ def _save(img, path, fmt="PNG", depth="8"):
     try:
         # Image.save() writes using the image's own buffer; for 16-bit we go through save_render
         # with view transform disabled so values are written unchanged.
-        if depth == "16":
+        if depth in ("16", "8f"):          # "8f": an 8-bit file from a float buffer, values unchanged
             s.file_format = fmt
             s.color_mode = "RGB"
-            s.color_depth = "16"
+            s.color_depth = "16" if depth == "16" else "8"
             vs = bpy.context.scene.view_settings
             old_vt, old_look = vs.view_transform, vs.look
             vs.view_transform = "Standard"
@@ -298,10 +361,18 @@ def safe_margin(mesh, uv_name, resolution, margin):
     return margin, "requested"
 
 
-def _bake_op(tmp, **kw):
-    # explicit context: the caller's override may still name the (now render-hidden) original object
-    with bpy.context.temp_override(active_object=tmp, object=tmp, selected_objects=[tmp],
-                                   selected_editable_objects=[tmp]):
+def _copy_seed(src, dst):
+    """The per-object variation seed (materials.vary_per_object) must be the same on the bake copy."""
+    if src.get("grit_seed") is not None:
+        dst["grit_seed"] = src["grit_seed"]
+
+
+def _bake_op(tmps, **kw):
+    # explicit context: the caller's override may still name the (now render-hidden) original object.
+    # Several objects bake into the same images in one call (Blender does not clear between them).
+    tmps = list(tmps) if isinstance(tmps, (list, tuple)) else [tmps]
+    with bpy.context.temp_override(active_object=tmps[0], object=tmps[0], selected_objects=tmps,
+                                   selected_editable_objects=tmps):
         return bpy.ops.object.bake(**kw)
 
 
@@ -334,8 +405,12 @@ def _coverage(tmp, mats, uv_name, resolution):
 
 def bake_pbr(obj, out_dir, resolution=1024, samples=16, margin=8, maps=MAPS, pack_orm=True,
              directx_normal=False, prefix=None, report=print, uv_map=None, trim_safe_margin=True,
-             uv_mode="EXISTING", fill_gaps=True, engine="NONE", game_asset=False):
+             uv_mode="EXISTING", fill_gaps=True, engine="NONE", game_asset=False, normal_16bit=True,
+             vertex_masks=False, seam_mode="ANGLE"):
     """Bake the object's materials to PBR maps. Returns {map: filepath} plus 'uv_map', 'margin' info.
+
+    v0.6: normal_16bit=False writes 8-bit normal maps; vertex_masks (with game_asset) also bakes the wear / grime
+    / decal masks into the colour attribute 'GritMask' of the game-ready copy; seam_mode is passed to Game UV.
 
     v0.2 correctness rules:
     * the bake runs on a temporary object holding the *evaluated* mesh (modifiers / Geometry Nodes applied,
@@ -371,11 +446,12 @@ def bake_pbr(obj, out_dir, resolution=1024, samples=16, margin=8, maps=MAPS, pac
     mesh.name = f"{prefix}__grit_bake"
     tmp = bpy.data.objects.new(f"{prefix}__grit_bake", mesh)
     tmp.matrix_world = obj.matrix_world.copy()
+    _copy_seed(obj, tmp)
     scene.collection.objects.link(tmp)
     keep_tmp = False
     if not mesh.uv_layers:
         if uv_mode in ("AUTO", "GAME"):
-            uvtools.game_unwrap(tmp, uvtools.GAME_UV, resolution, max(margin, 2))
+            uvtools.game_unwrap(tmp, uvtools.GAME_UV, resolution, max(margin, 2), seam_mode=seam_mode)
         else:
             _smart_project(tmp)
         keep_tmp = True
@@ -388,6 +464,8 @@ def bake_pbr(obj, out_dir, resolution=1024, samples=16, margin=8, maps=MAPS, pac
         raise RuntimeError(f"UV map '{uv_name}' not found on the evaluated mesh ({[l.name for l in obj.data.uv_layers]})")
     trim_layout = is_trim_mapped(mesh, uv_name) or (uv_name == "UVUnique" and _face_int(mesh, "grit_pipe_id") is not None)
     quality = uvtools.uv_quality(mesh, uv_name)
+    if not trim_layout:
+        uvtools.refine_overlap(tmp, uv_name, quality)      # exact test: stacked islands in a half-empty layout
     unwrap_info = None
     if not trim_layout and not keep_tmp and (uv_mode == "GAME" or (uv_mode == "AUTO" and uvtools.needs_unwrap(quality))):
         report(f"Grit: UV '{uv_name}': {uvtools.describe(quality)} -> baking into a new '{uvtools.GAME_UV}' layout")
@@ -398,7 +476,7 @@ def bake_pbr(obj, out_dir, resolution=1024, samples=16, margin=8, maps=MAPS, pac
             # no modifiers, or only topology-preserving ones (Grit Edge Distance, Displace...): UV layers pass through
             bpy.data.objects.remove(tmp)
             bpy.data.meshes.remove(mesh)
-            unwrap_info = uvtools.game_unwrap(obj, uvtools.GAME_UV, resolution, max(margin, 2))
+            unwrap_info = uvtools.game_unwrap(obj, uvtools.GAME_UV, resolution, max(margin, 2), seam_mode=seam_mode)
             obj.data.update()
             dg = bpy.context.evaluated_depsgraph_get()
             dg.update()
@@ -406,9 +484,10 @@ def bake_pbr(obj, out_dir, resolution=1024, samples=16, margin=8, maps=MAPS, pac
             mesh.name = f"{prefix}__grit_bake"
             tmp = bpy.data.objects.new(f"{prefix}__grit_bake", mesh)
             tmp.matrix_world = obj.matrix_world.copy()
+            _copy_seed(obj, tmp)
             scene.collection.objects.link(tmp)
         else:
-            unwrap_info = uvtools.game_unwrap(tmp, uvtools.GAME_UV, resolution, max(margin, 2))
+            unwrap_info = uvtools.game_unwrap(tmp, uvtools.GAME_UV, resolution, max(margin, 2), seam_mode=seam_mode)
             keep_tmp = True
             if not game_asset:
                 report(f"Grit: modifiers change the topology; baked onto the evaluated copy kept as "
@@ -437,39 +516,115 @@ def bake_pbr(obj, out_dir, resolution=1024, samples=16, margin=8, maps=MAPS, pac
         bpy.data.meshes.remove(mesh)
         raise RuntimeError("Object has no node materials to bake")
 
-    # --- scene / selection setup
-    prev = dict(engine=scene.render.engine, samples=scene.cycles.samples, device=scene.cycles.device,
-                denoise=scene.cycles.use_denoising)
-    prev_sel = [o for o in bpy.context.selected_objects]
-    prev_active = bpy.context.view_layer.objects.active
-    prev_hide = obj.hide_render
-    obj.hide_render = True          # the temp copy replaces it (no double occlusion in AO / bevel)
-    scene.render.engine = "CYCLES"
-    scene.cycles.device = "CPU"
-    scene.cycles.samples = samples
-    scene.cycles.use_denoising = False
-    for o in prev_sel:
-        o.select_set(False)
-    tmp.select_set(True)
-    bpy.context.view_layer.objects.active = tmp
-    bake = scene.render.bake
-    prev_bake = {k: getattr(bake, k) for k in ("margin", "margin_type", "use_selected_to_active", "target",
-                                               "use_clear", "normal_space") if hasattr(bake, k)}
-    bake.margin = margin
-    if hasattr(bake, "margin_type"):
-        bake.margin_type = "EXTEND"
-    bake.use_selected_to_active = False
-    bake.target = "IMAGE_TEXTURES"
-    bake.use_clear = True
+    results, images, nearest = {}, {}, None
+    done = False
+    try:
+        with _BakeScene([obj], [tmp], samples, margin):
+            results, images, nearest = _bake_maps(
+                [tmp], mats, uv_name, resolution, margin, maps, out_dir, prefix, pack_orm, directx_normal, engine,
+                fill_gaps and not trim_layout, normal_16bit, vertex_masks and game_asset, report)
+        done = True
+    finally:
+        if game_asset and done:
+            pass                      # finished below, once the scene state is restored
+        elif keep_tmp:
+            tmp.name = f"{obj.name}_bake_mesh"
+            tmp.data.name = tmp.name
+            tmp.hide_render = True
+        else:
+            bpy.data.objects.remove(tmp)
+            bpy.data.meshes.remove(mesh)
+    results["uv_map"] = uv_name
+    results["texel_density"] = round(density, 1) if density else None
+    if game_asset:
+        ga = _make_game_asset(obj, tmp, results, uv_name)
+        results["game_asset"] = ga.name
+        report(f"game-ready copy '{ga.name}' in collection '{GAME_COLLECTION}': modifiers applied, one UV map, "
+               "baked material")
+    results["margin"] = margin
+    results["margin_reason"] = reason
+    results["uv_quality"] = quality
+    results["uv_unwrap"] = unwrap_info
+    results["gap_fill"] = nearest is not None
+    report(f"bake: UV '{uv_name}', margin {margin}px ({reason}), EXTEND"
+           + (", gaps filled with nearest island texels" if nearest is not None else ""))
+    _write_report(out_dir, prefix, results, resolution, engine, mats)
+    return results
 
+
+class _BakeScene:
+    """Scene state for a bake: Cycles on the CPU, the originals hidden from the render (their copies replace them,
+    so AO and bevels are not occluded twice), the copies selected. Everything is put back on exit."""
+
+    def __init__(self, originals, tmps, samples, margin):
+        self.originals, self.tmps, self.samples, self.margin = originals, tmps, samples, margin
+
+    def __enter__(self):
+        scene = bpy.context.scene
+        bake = scene.render.bake
+        self.prev = dict(engine=scene.render.engine, samples=scene.cycles.samples, device=scene.cycles.device,
+                         denoise=scene.cycles.use_denoising)
+        self.prev_sel = [o for o in bpy.context.selected_objects]
+        self.prev_active = bpy.context.view_layer.objects.active
+        self.prev_hide = [o.hide_render for o in self.originals]
+        self.prev_bake = {k: getattr(bake, k) for k in ("margin", "margin_type", "use_selected_to_active", "target",
+                                                        "use_clear", "normal_space") if hasattr(bake, k)}
+        for o in self.originals:
+            o.hide_render = True
+        scene.render.engine = "CYCLES"
+        scene.cycles.device = "CPU"
+        scene.cycles.samples = self.samples
+        scene.cycles.use_denoising = False
+        for o in self.prev_sel:
+            o.select_set(False)
+        for t in self.tmps:
+            t.select_set(True)
+        bpy.context.view_layer.objects.active = self.tmps[0]
+        bake.margin = self.margin
+        if hasattr(bake, "margin_type"):
+            bake.margin_type = "EXTEND"
+        bake.use_selected_to_active = False
+        bake.target = "IMAGE_TEXTURES"
+        bake.use_clear = True
+        return self
+
+    def __exit__(self, *exc):
+        scene = bpy.context.scene
+        bake = scene.render.bake
+        for o, h in zip(self.originals, self.prev_hide):
+            o.hide_render = h
+        for k, v in self.prev_bake.items():
+            setattr(bake, k, v)
+        scene.render.engine = self.prev["engine"]
+        scene.cycles.samples = self.prev["samples"]
+        scene.cycles.device = self.prev["device"]
+        scene.cycles.use_denoising = self.prev["denoise"]
+        for o in self.originals + self.tmps:
+            try:
+                o.select_set(False)
+            except (ReferenceError, RuntimeError):
+                pass
+        for o in self.prev_sel:
+            try:
+                o.select_set(True)
+            except (ReferenceError, RuntimeError):
+                pass
+        bpy.context.view_layer.objects.active = self.prev_active
+
+
+def _bake_maps(tmps, mats, uv_name, resolution, margin, maps, out_dir, prefix, pack_orm, directx_normal, engine,
+               fill_gaps, normal_16bit, vertex_masks, report):
+    """Bake every map of `maps` from the objects in tmps (all using UV layer uv_name) into one texture set and
+    save it. Call inside _BakeScene. Returns (results, images, nearest)."""
+    scene = bpy.context.scene
+    bake = scene.render.bake
     img_nodes = []
     results, images = {}, {}
     nearest = covered = None
-    done = False
     try:
         if fill_gaps or "height" in maps:
-            covered = _coverage(tmp, mats, uv_name, resolution)
-            if fill_gaps and not trim_layout and covered.any() and not covered.all():
+            covered = _coverage(tmps, mats, uv_name, resolution)
+            if fill_gaps and covered.any() and not covered.all():
                 nearest = uvtools.nearest_index(covered)
         for key in maps:
             linear = key not in ("base_color", "emission")
@@ -492,14 +647,14 @@ def bake_pbr(obj, out_dir, resolution=1024, samples=16, margin=8, maps=MAPS, pac
                 img_nodes.append((node, nt))
             if key == "normal":
                 bake.normal_space = "TANGENT"
-                _bake_op(tmp, type="NORMAL", margin=margin, uv_layer=uv_name)
+                _bake_op(tmps, type="NORMAL", margin=margin, uv_layer=uv_name)
             elif key == "ao":
-                _bake_op(tmp, type="AO", margin=margin, uv_layer=uv_name)
+                _bake_op(tmps, type="AO", margin=margin, uv_layer=uv_name)
             elif key == "roughness":
-                _bake_op(tmp, type="ROUGHNESS", margin=margin, uv_layer=uv_name)
+                _bake_op(tmps, type="ROUGHNESS", margin=margin, uv_layer=uv_name)
             else:
                 with _EmitRewire(mats, key):
-                    _bake_op(tmp, type="EMIT", margin=margin, uv_layer=uv_name)
+                    _bake_op(tmps, type="EMIT", margin=margin, uv_layer=uv_name)
             images[key] = img
             if nearest is not None:
                 img.pixels.foreach_set(uvtools.fill_gaps(_pixels(img), covered, nearest).ravel())
@@ -529,7 +684,8 @@ def bake_pbr(obj, out_dir, resolution=1024, samples=16, margin=8, maps=MAPS, pac
                 results["emission_strength"] = max(peak, 1.0)
                 _save(img, path)
             elif key == "normal":
-                _save(img, path, depth="16")
+                ndepth = "16" if normal_16bit else "8f"
+                _save(img, path, depth=ndepth)
                 if directx_normal:
                     px = _pixels(img).copy()
                     px[..., 1] = 1.0 - px[..., 1]
@@ -537,7 +693,7 @@ def bake_pbr(obj, out_dir, resolution=1024, samples=16, margin=8, maps=MAPS, pac
                     dx.colorspace_settings.name = "Non-Color"
                     dx.pixels.foreach_set(px.ravel())
                     p2 = os.path.join(out_dir, f"{prefix}_normal_dx.png")
-                    _save(dx, p2, depth="16")
+                    _save(dx, p2, depth=ndepth)
                     results["normal_dx"] = p2
             else:
                 _save(img, path)
@@ -557,51 +713,118 @@ def bake_pbr(obj, out_dir, resolution=1024, samples=16, margin=8, maps=MAPS, pac
             report(f"packed ORM -> {p}")
         if engine:
             results["engine_files"] = export_engine_set(engine, images, results, out_dir, prefix, resolution, report)
-        done = True
+        if vertex_masks:
+            # the same wear / grime / decal masks as the 'masks' map, per face corner: engines can drive a tiling
+            # material with them on assets too large for unique textures
+            for n in img_nodes:
+                n[1].nodes.remove(n[0])
+            img_nodes = []
+            for t in tmps:
+                ca = t.data.color_attributes
+                attr = ca.get(VERTEX_MASK_ATTR) or ca.new(VERTEX_MASK_ATTR, "BYTE_COLOR", "CORNER")
+                ca.active_color = attr
+                if hasattr(ca, "render_color_index"):
+                    ca.render_color_index = list(ca).index(attr)
+            bake.target = "VERTEX_COLORS"
+            try:
+                with _EmitRewire(mats, "masks"):
+                    _bake_op(tmps, type="EMIT")
+            finally:
+                bake.target = "IMAGE_TEXTURES"
+            results["vertex_masks"] = VERTEX_MASK_ATTR
+            report(f"wear / grime / decal masks -> colour attribute '{VERTEX_MASK_ATTR}'")
     finally:
         for n, nt in img_nodes:
             nt.nodes.remove(n)
-        obj.hide_render = prev_hide
-        if game_asset and done:
-            pass                      # finished below, once the scene state is restored
-        elif keep_tmp:
-            tmp.name = f"{obj.name}_bake_mesh"
-            tmp.data.name = tmp.name
-            tmp.hide_render = True
-        else:
-            bpy.data.objects.remove(tmp)
-            bpy.data.meshes.remove(mesh)
-        for k, v in prev_bake.items():
-            setattr(bake, k, v)
-        scene.render.engine = prev["engine"]
-        scene.cycles.samples = prev["samples"]
-        scene.cycles.device = prev["device"]
-        scene.cycles.use_denoising = prev["denoise"]
-        obj.select_set(False)
-        for o in prev_sel:
-            o.select_set(True)
-        bpy.context.view_layer.objects.active = prev_active
-    results["uv_map"] = uv_name
-    results["texel_density"] = round(density, 1) if density else None
-    if game_asset:
-        ga = _make_game_asset(obj, tmp, results, uv_name)
-        results["game_asset"] = ga.name
-        report(f"game-ready copy '{ga.name}' in collection '{GAME_COLLECTION}': modifiers applied, one UV map, "
-               "baked material")
-    results["margin"] = margin
-    results["margin_reason"] = reason
-    results["uv_quality"] = quality
-    results["uv_unwrap"] = unwrap_info
-    results["gap_fill"] = nearest is not None
-    report(f"bake: UV '{uv_name}', margin {margin}px ({reason}), EXTEND"
-           + (", gaps filled with nearest island texels" if nearest is not None else ""))
+    return results, images, nearest
+
+
+def _write_report(out_dir, prefix, results, resolution, engine, mats, objects=None):
     with open(os.path.join(out_dir, f"{prefix}_bake.json"), "w") as f:
-        json.dump(dict(uv_map=uv_name, margin_px=margin, margin_reason=reason, resolution=resolution,
-                       uv_quality=quality, uv_unwrap=unwrap_info, gap_fill=nearest is not None,
-                       texel_density_px_per_m=results["texel_density"], engine=engine,
+        json.dump(dict(uv_map=results.get("uv_map"), margin_px=results.get("margin"),
+                       margin_reason=results.get("margin_reason"), resolution=resolution,
+                       uv_quality=results.get("uv_quality"), uv_unwrap=results.get("uv_unwrap"),
+                       gap_fill=results.get("gap_fill"), texel_density_px_per_m=results.get("texel_density"),
+                       objects=objects, engine=engine,
                        engine_files={k: os.path.basename(v) for k, v in results.get("engine_files", {}).items()},
+                       material_ids={m.name: [round(c, 4) for c in id_color(i)[:3]] for i, m in enumerate(mats)}
+                       if "id" in results else None,
                        maps={k: os.path.basename(v) for k, v in results.items() if isinstance(v, str) and v.endswith(".png")}),
                   f, indent=1)
+
+
+def bake_set(objs, out_dir, name, resolution=1024, samples=16, margin=8, maps=MAPS, pack_orm=True,
+             directx_normal=False, report=print, fill_gaps=True, engine="NONE", normal_16bit=True,
+             vertex_masks=False, seam_mode="ANGLE"):
+    """Bake several objects into ONE texture set (a shared atlas), named `name`.
+
+    Every object is copied with its modifiers applied; each copy is unwrapped on its own (Game UV), then all
+    islands are scaled to the same texel density (object scale counted) and packed into one 0..1 square. The
+    copies stay as '<object>_game' in the collection 'Grit Game Assets', each with one UV map and all sharing the
+    material '<name>_baked'. The originals are not changed, and each one keeps its own object-space wear pattern,
+    because it is baked from its own copy and not from a joined mesh."""
+    scene = bpy.context.scene
+    objs = [o for o in dict.fromkeys(objs) if o.type in ("MESH", "CURVE")]
+    if not objs:
+        raise RuntimeError("No mesh objects to bake")
+    out_dir = bpy.path.abspath(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    prefix = bpy.path.clean_name(name)
+    engine = engine if engine in ENGINES else None
+    directx_normal = directx_normal or engine == "UNREAL"
+    dg = bpy.context.evaluated_depsgraph_get()
+    tmps = []
+    try:
+        for o in objs:
+            mesh = bpy.data.meshes.new_from_object(o.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+            if not len(mesh.polygons):
+                bpy.data.meshes.remove(mesh)
+                continue
+            t = bpy.data.objects.new(f"{o.name}__grit_bake", mesh)
+            t.matrix_world = o.matrix_world.copy()
+            _copy_seed(o, t)
+            scene.collection.objects.link(t)
+            tmps.append((o, t))
+        if not tmps:
+            raise RuntimeError("The objects have no faces to bake")
+        for _o, t in tmps:
+            uvtools.game_unwrap(t, uvtools.GAME_UV, resolution, max(margin, 2), seam_mode=seam_mode)
+        info = uvtools.pack_together([t for _o, t in tmps], uvtools.GAME_UV, resolution, max(margin, 2),
+                                     scene.unit_settings.scale_length)
+        uv_name = uvtools.GAME_UV
+        mats = []
+        for _o, t in tmps:
+            me = t.data
+            me.uv_layers.active = me.uv_layers[uv_name]
+            for l in me.uv_layers:
+                l.active_render = (l.name == uv_name)
+            mats += [s.material for s in t.material_slots if s.material and s.material.node_tree]
+        mats = list(dict.fromkeys(mats))
+        if not mats:
+            raise RuntimeError("The objects have no node materials to bake")
+        with _BakeScene([o for o, _t in tmps], [t for _o, t in tmps], samples, margin):
+            results, _images, nearest = _bake_maps(
+                [t for _o, t in tmps], mats, uv_name, resolution, margin, maps, out_dir, prefix, pack_orm,
+                directx_normal, engine, fill_gaps, normal_16bit, vertex_masks, report)
+    except Exception:
+        for _o, t in tmps:
+            me = t.data
+            bpy.data.objects.remove(t)
+            bpy.data.meshes.remove(me)
+        raise
+    results.update(uv_map=uv_name, margin=margin, margin_reason="requested", gap_fill=nearest is not None,
+                   uv_unwrap=info, texel_density=info.get("texel_density"))
+    shared = None
+    made = []
+    for o, t in tmps:
+        ga = _make_game_asset(o, t, results, uv_name, material=shared, material_name=f"{prefix}_baked")
+        shared = ga.data.materials[0]
+        made.append(ga.name)
+    results["game_assets"] = made
+    results["material"] = shared.name
+    report(f"{len(made)} objects share the texture set '{prefix}' and the material '{shared.name}' "
+           f"(collection '{GAME_COLLECTION}')")
+    _write_report(out_dir, prefix, results, resolution, engine, mats, objects=made)
     return results
 
 
@@ -645,6 +868,15 @@ def build_baked_material(obj, results, name=None):
         es = bsdf.inputs.get("Emission Strength")
         if es is not None:
             es.default_value = results.get("emission_strength", 1.0)
+    if "opacity" in results and bsdf.inputs.get("Alpha") is not None:
+        t = nt.nodes.new("ShaderNodeTexImage")
+        t.image = bpy.data.images.load(results["opacity"], check_existing=True)
+        t.image.colorspace_settings.name = "Non-Color"
+        t.location = (-500, y)
+        y -= 280
+        if uvn:
+            nt.links.new(uvn.outputs["UV"], t.inputs["Vector"])
+        nt.links.new(t.outputs["Color"], bsdf.inputs["Alpha"])
     if "normal" in results:
         t = nt.nodes.new("ShaderNodeTexImage")
         t.image = bpy.data.images.load(results["normal"], check_existing=True)

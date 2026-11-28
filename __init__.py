@@ -8,9 +8,12 @@ import bpy
 from bpy.props import (BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty)
 
 from . import library, materials, operators, ui, shader_groups, geo_groups, bake, seamless, weathering, trim, uvtools  # noqa: F401
-from . import decals, base_materials  # noqa: F401
+from . import decals, decal_lib, base_materials  # noqa: F401
 
-VERSION = (0, 5, 0)   # keep in sync with blender_manifest.toml
+VERSION = (0, 7, 0)   # keep in sync with blender_manifest.toml
+AUTHOR = "Dan Sandner"
+HOME = "https://github.com/sandner-art/grit"
+__author__ = AUTHOR
 
 
 # Blender 4.5+ warns about "//" paths unless the property opts in (flag absent before 4.5).
@@ -32,10 +35,17 @@ class GRIT_Preferences(bpy.types.AddonPreferences):
         description="Pack the bundled maps a material uses into the .blend, so the file renders on machines "
                     "without Grit (each map adds 0.1-2 MB to the file)")
 
+    user_decal_dir: StringProperty(
+        name="Decal Folder", subtype="DIR_PATH", **_REL,
+        description="Folder with your own decals: images (sign.png, sign_normal.png, sign_height.png, "
+                    "sign_roughness.png, sign_alpha.png) and atlas .json files. They show up in the decal list")
+
     def draw(self, context):
         self.layout.prop(self, "user_texture_dir")
+        self.layout.prop(self, "user_decal_dir")
         self.layout.prop(self, "pack_bundled")
         self.layout.label(text="Bundled maps: " + library.BUNDLED_DIR)
+        ui.draw_about(self.layout.box(), context)
 
 
 class GRIT_SceneSettings(bpy.types.PropertyGroup):
@@ -64,6 +74,30 @@ class GRIT_SceneSettings(bpy.types.PropertyGroup):
                                                         for k, v in bake.ENGINES.items()],
         description="Unreal: T_Name_BC / _N (DirectX) / _ORM. Unity: _BaseMap, _Normal, _MetallicSmoothness, "
                     "_Occlusion. Unity HDRP: _MaskMap. Godot / glTF: _albedo, _normal, _orm")
+    bake_opacity: BoolProperty(name="Opacity", default=False, description="Also bake the material's Alpha")
+    bake_id: BoolProperty(name="Material ID", default=False,
+                          description="Also bake a map with one flat colour per material (the colours are listed "
+                                      "in <name>_bake.json)")
+    bake_masks: BoolProperty(name="Masks", default=False,
+                             description="Also bake the layer masks: R = edge wear (chipped paint), G = grime, "
+                                         "dirt and weathering, B = decals")
+    bake_normal_16bit: BoolProperty(name="16-bit Normal", default=True,
+                                    description="Off: 8-bit normal maps (a third of the file size; fine for most "
+                                                "game assets, can band on large smooth curves)")
+    bake_vertex_masks: BoolProperty(
+        name="Masks to Vertex Colors", default=False,
+        description="Game-ready copy: also bake the wear / grime / decal masks into the color attribute 'GritMask', "
+                    "for engine shaders on assets too large for unique textures")
+    bake_scope: EnumProperty(name="Bake", default="ACTIVE", items=[
+        ("ACTIVE", "Active Object", "One texture set for the active object"),
+        ("SELECTED", "Selected, Shared Set", "All selected objects into ONE texture set (a shared atlas): each "
+                                             "gets a game-ready copy, all copies share one baked material")])
+    bake_set_name: StringProperty(name="Set Name", default="Set", description="File prefix of a shared texture set")
+    uv_seam_mode: EnumProperty(name="Game UV Cuts", default="ANGLE", items=[
+        ("ANGLE", "By Angle", "Smart UV Project by angle; your seams and sharp marks are not read"),
+        ("MARKED", "Seams + Sharp Edges", "Cut at marked seams, at edges marked sharp and at steep edges; the rest "
+                                          "stays in one island. Hard edges then always sit on a UV border, which "
+                                          "tangent-space normal maps need")])
     bake_game_asset: BoolProperty(
         name="Create Game-Ready Copy", default=False,
         description="Keep the baked mesh as '<name>_game': modifiers applied, only the baked UV map (as channel 0, "
@@ -109,18 +143,33 @@ class GRIT_SceneSettings(bpy.types.PropertyGroup):
                                       description="0: decal pristine on top of the wear; 1: edge-wear chips cut it")
     decal_depth: FloatProperty(name="Depth", default=0.0, min=0.0, max=1000.0, subtype="DISTANCE",
                                description="How far the decal reaches above and below the surface. 0 = automatic: "
-                                           "a quarter of the size, shortened to stop before an inner wall")
+                                           "a quarter of the size, more on curved surfaces, shortened to stop "
+                                           "before an inner wall")
+    decal_weather_through: FloatProperty(name="Weather Through", default=0.0, min=0.0, max=1.0,
+                                         description="New decals: the material's rust, dirt and other weathering "
+                                                     "layers show through them")
+    decal_self_wear: FloatProperty(name="Flaking", default=0.0, min=0.0, max=1.0,
+                                   description="New decals: the decal itself flakes off in patches")
+    trim_wear: FloatProperty(name="Wear", default=0.0, min=0.0, max=1.0, subtype="FACTOR",
+                             description="Trim sheet: paint chips to bare metal on ridges and in patches, scuffs "
+                                         "along the run; rubber and plastic are abraded")
+    trim_dirt: FloatProperty(name="Dirt", default=0.0, min=0.0, max=1.0, subtype="FACTOR",
+                             description="Trim sheet: grime in the gaps between pipes and at ring roots")
+    trim_rust: FloatProperty(name="Rust", default=0.0, min=0.0, max=1.0, subtype="FACTOR",
+                             description="Trim sheet: rust on bare and chipped metal")
+    decal_import_alpha: EnumProperty(name="Alpha From", default="AUTO", items=decal_lib.ALPHA_MODES)
     decal_where: EnumProperty(name="Place At", default="CURSOR", items=[
         ("CURSOR", "3D Cursor", ""), ("SELECTION", "Selected Faces", ""), ("CENTER", "Top Center", "")])
 
 
-classes = (GRIT_Preferences, GRIT_SceneSettings) + operators.classes + tuple(ui.classes)
+classes = (GRIT_Preferences, GRIT_SceneSettings, decals.GRIT_DecalSettings) + operators.classes + tuple(ui.classes)
 
 
 def register():
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Scene.grit = PointerProperty(type=GRIT_SceneSettings)
+    bpy.types.Object.grit_decal = PointerProperty(type=decals.GRIT_DecalSettings)
     bpy.types.Material.grit_wear_role = EnumProperty(
         name="Wear Role", items=materials.WEAR_ROLES, default="AUTO",
         description="How Grit wears this material with 'Apply to All Materials'")
@@ -128,7 +177,9 @@ def register():
 
 def unregister():
     del bpy.types.Scene.grit
+    del bpy.types.Object.grit_decal
     del bpy.types.Material.grit_wear_role
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
     library.unregister()
+    decal_lib.clear_previews()

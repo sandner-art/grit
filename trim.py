@@ -57,6 +57,9 @@ for _i, _c in enumerate(PIPE_PAINTS):
 CABLE_COLS = [(0.03, 0.03, 0.03), (0.4, 0.04, 0.02), (0.04, 0.1, 0.3), (0.5, 0.45, 0.05), (0.15, 0.15, 0.15)]
 for _i, _c in enumerate(CABLE_COLS):
     PALETTE[40 + _i] = (_c, 0.5, 0.0)
+# ids that are paint on steel: wear chips them to bare metal. Every other non-metal id is rubber, plastic or
+# fibre, which wear abrades (lighter, rougher) and rust leaves alone.
+PAINT_ON_STEEL = (1, 4, 5) + tuple(range(10, 10 + len(PIPE_PAINTS)))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -251,9 +254,21 @@ def _blur_u_periodic(a, r):
     return (c[k:] - c[:-k]) / k
 
 
-def generate(kind, height_px=512, seed=0, normal_strength=1.0):
+def _smooth(x):
+    x = np.clip(x, 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def generate(kind, height_px=512, seed=0, normal_strength=1.0, wear=0.0, dirt=0.0, rust=0.0):
     """Generate all maps for a trim kind. Returns dict of float arrays (H, W[, 3]) in Blender image order
-    (row 0 = v 0) plus 'meta'."""
+    (row 0 = v 0) plus 'meta'.
+
+    v0.7 wear and tear, baked into the sheet so it tiles with it (all noise is periodic in u), each 0..1:
+      wear: paint chips to bare metal, first on ridges (flange and ring edges, the crowns of pipes), then in
+            growing patches; scuffs along the run; bare metal polishes on its ridges;
+      dirt: grime in the cavities between pipes and at ring roots, plus loose patches;
+      rust: rust on bare and chipped metal, creeping out of the cavities.
+    With all three at 0 the maps are exactly the clean sheet. 'masks' holds R = chips, G = dirt, B = rust."""
     if kind not in GENERATORS:
         raise KeyError(kind)
     s = Sheet(height_px, seed)
@@ -271,11 +286,58 @@ def generate(kind, height_px=512, seed=0, normal_strength=1.0):
     ao = np.clip(1.0 - np.clip(blur - h, 0, None) / (0.5 * rb + 1e-6) * 0.6, 0.25, 1.0)
     (ao,) = _fill_gutters(s, [ao])
     grime = s.vnoise(8, 4, octaves=4)
-    wear = s.vnoise(16, 8, octaves=3)
+    s.vnoise(16, 8, octaves=3)      # drawn and unused since 0.2: kept so clean sheets stay bit-identical
     albedo = ch[..., :3] * (0.55 + 0.45 * ao[..., None]) * (0.85 + 0.3 * grime[..., None])
     rough = np.clip(ch[..., 3] + 0.15 * (grime - 0.5) + 0.25 * (1 - ao), 0.05, 1.0)
     metal = ch[..., 4]
-    # worn paint shows metal on raised paint pixels (small amount)
+    masks = np.zeros(h.shape + (3,))
+    wear, dirt, rust = (float(np.clip(v, 0.0, 1.0)) for v in (wear, dirt, rust))
+    if wear > 0 or dirt > 0 or rust > 0:
+        lerp = lambda a, b_, t: a + (b_ - a) * t
+        rw = max(2, s.H // 64)
+        curv = (h - _blur_u_periodic(h, rw)) / (0.35 * rw + 1e-6)   # > 0 ridges and crowns, < 0 cavities
+        (curv,) = _fill_gutters(s, [curv])
+        ridge, cav = np.clip(curv, 0.0, 1.0), np.clip(-curv, 0.0, 1.0)
+        fine = s.vnoise(64, 32, octaves=3)
+        painted = np.isin(ids, PAINT_ON_STEEL).astype(float)
+        soft = ((ch[..., 4] < 0.5) & (ids > 0)).astype(float) * (1.0 - painted)     # rubber, plastic, braid
+        chip = np.zeros_like(h)
+        if wear > 0:
+            n = 0.6 * s.vnoise(16, 8, octaves=3) + 0.4 * fine
+            score = ridge * 0.8 + n - (1.45 - 0.8 * wear)
+            chip = _smooth(score / 0.07) * painted
+            abrade = _smooth((score + 0.25) / 0.3) * soft * (0.35 + 0.45 * wear)
+            albedo = lerp(albedo, albedo * 0.6 + np.array((0.2, 0.2, 0.195)), abrade[..., None])
+            rough = rough + 0.22 * abrade
+            tone = 0.72 + 0.28 * ao
+            albedo = lerp(albedo, np.array((0.56, 0.56, 0.575)) * tone[..., None], chip[..., None])
+            rough = lerp(rough, 0.3 + 0.25 * fine, chip)
+            metal = lerp(metal, 1.0, chip)
+            streak = s.vnoise(4, 128, octaves=2)              # long in u, thin in v: scuffs along the run
+            scuff = _smooth((streak - (0.84 - 0.24 * wear)) / 0.05) * np.clip(painted + soft, 0, 1) * (1.0 - chip)
+            albedo = lerp(albedo, np.clip(albedo * 1.45 + 0.025, 0, 1), (0.55 * scuff)[..., None])
+            rough = rough + 0.16 * scuff
+            rough = rough - 0.12 * wear * ridge * (1.0 - painted)      # bare metal polishes on its ridges
+            masks[..., 0] = np.clip(chip + abrade, 0.0, 1.0)
+        if rust > 0:
+            rn = 0.65 * s.vnoise(12, 6, octaves=4) + 0.35 * fine
+            bare = np.clip((ch[..., 4] >= 0.5) * (ids > 0) + chip, 0.0, 1.0)
+            r = _smooth((rn + 0.5 * cav + 0.35 * (1.0 - ao) - (0.95 - 0.8 * rust)) / 0.1)
+            r = r * np.clip(bare + 0.35 * rust * cav * painted, 0.0, 1.0)   # on metal; a little creeps onto paint
+            rcol = lerp(np.array((0.2, 0.065, 0.02)), np.array((0.42, 0.17, 0.045)), fine[..., None])
+            albedo = lerp(albedo, rcol * (0.7 + 0.3 * ao[..., None]), r[..., None])
+            rough = lerp(rough, 0.82, r)
+            metal = metal * (1.0 - r)
+            masks[..., 2] = r
+        if dirt > 0:
+            dn = s.vnoise(12, 6, octaves=4)
+            d = (1.0 - ao) * 1.7 + cav * 1.1 + _smooth((dn - (1.0 - 0.55 * dirt)) / 0.25) * 0.9
+            d = np.clip(d * dirt * (0.55 + 0.45 * fine) * 1.4, 0.0, 1.0) * (ids > 0)
+            albedo = lerp(albedo, np.array((0.075, 0.058, 0.04)), (0.88 * d)[..., None])
+            rough = lerp(rough, 0.88, d)
+            metal = metal * (1.0 - 0.9 * d)
+            masks[..., 1] = d
+        rough = np.clip(rough, 0.05, 1.0)
     # normal from height (pixel units), periodic in u
     dx = (np.roll(h, -1, 1) - np.roll(h, 1, 1)) * 0.5 * normal_strength
     dy = np.gradient(h, axis=0) * normal_strength
@@ -296,7 +358,8 @@ def generate(kind, height_px=512, seed=0, normal_strength=1.0):
                      "card row = flat strips with the cylinder profile in the texture")
     out = dict(albedo=np.clip(srgb(np.clip(albedo, 0, 1)), 0, 1), roughness=rough, metallic=metal, ao=ao,
                height=h / hmax, normal=normal_gl, normal_dx=normal_dx, id=idpal[ids],
-               orm=np.dstack([ao, rough, metal]))
+               orm=np.dstack([ao, rough, metal]), masks=masks)
+    meta["wear"] = dict(wear=wear, dirt=dirt, rust=rust)
     keys = list(out)
     filled = _fill_gutters(s, [out[k] for k in keys])
     out = {k: v.astype(np.float32) for k, v in zip(keys, filled)}
@@ -342,6 +405,7 @@ MAP_SPECS = {  # key: (channels, colorspace, depth)
     "albedo": (3, "sRGB", "8"), "roughness": (1, "Non-Color", "8"), "metallic": (1, "Non-Color", "8"),
     "ao": (1, "Non-Color", "8"), "height": (1, "Non-Color", "16"), "normal": (3, "Non-Color", "16"),
     "normal_dx": (3, "Non-Color", "16"), "id": (3, "sRGB", "8"), "orm": (3, "Non-Color", "8"),
+    "masks": (3, "Non-Color", "8"),      # written only for worn sheets: R chips, G dirt, B rust
 }
 
 
@@ -365,16 +429,19 @@ def to_image(arr, name, colorspace="Non-Color", float_buffer=False):
     return img
 
 
-def export_trim(kind, out_dir, height_px=512, seed=0, maps=None, prefix=None, keys=None):
-    """Write the trim sheet as game-ready PNGs (+ ORM, DirectX normal, ID) and a layout json. Returns {key: path}."""
+def export_trim(kind, out_dir, height_px=512, seed=0, maps=None, prefix=None, keys=None, wear=0.0, dirt=0.0,
+                rust=0.0):
+    """Write the trim sheet as game-ready PNGs (+ ORM, DirectX normal, ID) and a layout json. Returns {key: path}.
+    wear / dirt / rust (0..1) bake wear and tear into the sheet; a worn sheet also gets a 'masks' map."""
     import bpy
     from .bake import _save
-    maps = maps or generate(kind, height_px, seed)
+    maps = maps or generate(kind, height_px, seed, wear=wear, dirt=dirt, rust=rust)
     out_dir = bpy.path.abspath(out_dir)
     os.makedirs(out_dir, exist_ok=True)
     prefix = prefix or f"grit_trim_{kind}"
     paths = {}
-    for k in keys or MAP_SPECS:
+    worn = any(maps["meta"].get("wear", {}).values())
+    for k in keys or [k for k in MAP_SPECS if k != "masks" or worn]:
         ch, cs, depth = MAP_SPECS[k]
         img = to_image(maps[k], f"{prefix}_{k}__export", cs, float_buffer=(depth == "16"))
         p = os.path.join(out_dir, f"{prefix}_{k}.png")
@@ -391,11 +458,14 @@ def export_trim(kind, out_dir, height_px=512, seed=0, maps=None, prefix=None, ke
     return paths
 
 
-def trim_material(kind, height_px=512, seed=0, image_dir=None, name=None, uv_map="UVMap", relative=False):
+def trim_material(kind, height_px=512, seed=0, image_dir=None, name=None, uv_map="UVMap", relative=False,
+                  wear=0.0, dirt=0.0, rust=0.0):
     """Image-based PBR trim material sampling the `uv_map` layer. With image_dir the PNGs are written there and
-    loaded (relative paths when `relative`); otherwise images are generated in memory and packed into the .blend."""
+    loaded (relative paths when `relative`); otherwise images are generated in memory and packed into the .blend.
+    wear / dirt / rust (0..1): wear and tear baked into the sheet (see generate). Calling it again with other
+    amounts updates the same material, so every object that uses the trim changes with it."""
     import bpy
-    maps = generate(kind, height_px, seed)
+    maps = generate(kind, height_px, seed, wear=wear, dirt=dirt, rust=rust)
     name = name or f"Grit Trim {KINDS[kind].split(' (')[0]}"
     mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
     if hasattr(mat, "use_nodes"):
@@ -450,6 +520,7 @@ def trim_material(kind, height_px=512, seed=0, image_dir=None, name=None, uv_map
     disp.inputs["Scale"].default_value = 0.0   # height kept for bakes / parallax; displacement off by default
     nt.links.new(tex["height"].outputs["Color"], disp.inputs["Height"])
     mat["grit_trim"] = kind
+    mat["grit_trim_wear"] = [float(wear), float(dirt), float(rust)]
     mat["grit_trim_layout"] = json.dumps({k: maps["meta"][k] for k in ("width", "height", "gutter_px", "wrap_row",
                                                                          "card_row", "tile_ratio", "periods_px")})
     return mat
