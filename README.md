@@ -9,9 +9,9 @@ you can move, and you can bring your own decal images. For game assets, Grit unw
 sets named and packed for Unreal, Unity or Godot, and leaves an export-ready copy of the mesh.
 
 - Author: Dan Sandner ([sandner-art](https://github.com/sandner-art))
-- Version: 0.7.0
-- Blender: 4.2 LTS or newer (tested on 4.2.0, 4.5.17 and 5.2.5 LTS, Linux)
-- License: GPL-3.0-or-later (see `LICENSE`); bundled texture maps CC BY-SA 4.0
+- Version: 0.9.0
+- Blender: 4.5 LTS or newer (tested on 4.5.17 and 5.2.5 LTS, Linux)
+- License: GPL-3.0-or-later (see `LICENSE`); bundled texture maps CC0 1.0 (public domain)
 - Home: https://github.com/sandner-art/grit
 
 ![A crate with the Sci-Fi Hull preset and four decals, a drum with Rusted Industrial and an imported mask decal](docs/images/crate_and_drum.jpg)
@@ -56,7 +56,7 @@ Windows (run in a terminal; a junction does not need admin rights):
 mklink /J "%APPDATA%\Blender Foundation\Blender\5.2\extensions\user_default\grit" C:\path\to\grit
 ```
 
-The link must be named `grit`, the same as the manifest `id`. Use `4.2` or `4.5` in the path for those versions.
+The link must be named `grit`, the same as the manifest `id`. Use `4.5` in the path for Blender 4.5.
 Create `extensions/user_default` if it does not exist yet; Blender creates it the first time you install an
 extension. Then enable Grit in Preferences > Get Extensions. Do not install a release zip and a development link at
 the same time.
@@ -73,11 +73,33 @@ caches are left out of the zip (`[build] paths_exclude_pattern` in the manifest)
 
 ### On GitHub
 
-`.github/workflows/build.yml` runs `tests/smoke_test.py` on every push with the `bpy` module (4.2.0, 4.5.17 and
-5.2.5), then downloads Blender, runs `tools/build.sh` and uploads `grit-<version>.zip` as a workflow artifact.
-Pushing a tag such as `v0.7.0` also attaches the zip to a GitHub release. `dist/` and `*.zip` are in `.gitignore`,
-so the zip is never committed; it comes from the workflow. The workflow has not run on GitHub yet: check the
-Blender download URL and the system packages on its first run.
+`.github/workflows/build.yml` runs `tests/smoke_test.py` on every push with the `bpy` module (4.5.17 and 5.2.5),
+then downloads Blender, runs `tools/build.sh` and uploads `grit-<version>.zip` as a workflow artifact (kept for 90
+days under Actions > the run > Artifacts). `dist/` and `*.zip` are in `.gitignore`, so the zip is never committed.
+
+A tag `v<version>` makes the same workflow create a GitHub release with the zip attached. The tag must sit on the
+commit that carries that version; the workflow stops with a message if the tag and `blender_manifest.toml`
+disagree. The complete sequence, from the repository folder:
+
+```sh
+# 1. the version: the same number in blender_manifest.toml (version) and __init__.py (VERSION)
+git status                                   # what changed
+git add -A
+git update-index --chmod=+x tools/build.sh   # Windows only: keep the build script executable
+git commit -m "Grit 0.9.0"
+git push origin main                         # tests and build run; wait for the green check under Actions
+
+# 2. the release
+git tag v0.9.0
+git push origin v0.9.0
+```
+
+A tag that was pushed on the wrong commit is removed with:
+
+```sh
+git tag -d v0.9.0
+git push origin --delete v0.9.0
+```
 
 ## Using it
 
@@ -166,6 +188,54 @@ Two ways, and they combine:
   "Apply to All Materials" and decals. These are in the object's space, so they do not repeat with the sheet. To
   take them into a game engine, bake the object (Pipe Run: UV map `UVUnique`).
 
+### Shading and Grit's modifiers
+
+Gravity Streaks and the legacy Edge Attribute subdivide the mesh to have points for their masks. With **Keep
+Shading** (on by default, Blender 4.5+) the object is shaded exactly as before; switch it off on the modifier for
+flat facets with a narrow shading bevel along their edges. Grit's edge modifiers are pinned to the end of the
+stack, behind "Smooth by Angle", because they read the finished shape and its normals. Modifiers you add later
+go in front of them, as they do with Smooth by Angle. If the panel says "Grit's edge modifiers are not last",
+press **Fix Modifier Order**.
+
+### Shading Bevel
+
+![A box as modelled, with the Shading Bevel modifier, and its low-poly copy with the bevel baked into the normal map](docs/images/shading_bevel.jpg)
+
+*Left: the mesh as modelled, 14 faces. Middle: Shading Bevel. Right: the 14-face game-ready copy with the bevel
+baked into its normal map.*
+
+Geometry > **Add Shading Bevel** makes hard edges look rounded without touching the shape. Each face is split,
+in its own plane, into an inner face, a strip along every hard edge and a small patch at every corner, and only
+the normals of the strips and patches are turned towards the neighbouring faces. The silhouette, the UV maps and
+the materials stay as they are, and it shows in EEVEE and in Cycles.
+
+The sliders appear in the Geometry section once an object has the modifier:
+
+- **Width**: the bevel's width on each face, in scene units. The button starts with 1.5 % of the object's size.
+- **Strength**: 1 rounds the edge completely, lower values keep a crease.
+- **Corner**: 1 gives round corners where bevelled edges meet, 0 mitres them like a picture frame.
+- **Min Angle**: only edges where the shading breaks by more than this are bevelled. That follows edges marked
+  sharp, Smooth by Angle and flat-shaded faces. Smooth edges are left alone.
+- **Flatten**: shades the inside of every face flat. On a smooth-shaded surface this gives flat facets with soft
+  bands between them (lower Min Angle below the angle between the facets).
+- **Concave**: off leaves inner edges hard.
+- **Max Width**: keeps the strips of small faces from overlapping. The bevel is narrower there.
+
+What else it gives you:
+
+- **Bake**: with **Bake onto Clean Mesh** (on by default) the bake leaves the bevel faces out and writes the
+  bevel into the tangent-space normal map, so the plain low-poly mesh shows it in a game engine. The bevel needs
+  about three texels of width to read; **Check UVs** shows the texel density.
+- **`grit_bevel`**: a face-corner attribute, 1 on a bevelled edge and 0 where the bevel ends. Read it with an
+  Attribute node for an edge mask of exactly the bevel's width, on any mesh density.
+- UV maps (three at most) and Grit's own edge distances are carried over exactly. Run **Add Shading Bevel** again
+  after adding or renaming UV maps.
+
+It costs faces: one inner face, plus a strip and two triangles for each bevelled edge of a face (13 for a quad
+with four hard edges). Gravity Streaks and the legacy Edge Attribute come after it in the stack and subdivide what
+they find, bevel faces included: a cylinder of 194 faces becomes 642 with the bevel and 168,000 with Edge
+Attribute at Subdivide 4 behind it. Use Edge Distance, which does not subdivide, or lower Subdivide.
+
 ### Bake and export
 
 - **Maps**: base colour, roughness, metallic, normal (OpenGL, optionally DirectX; 16-bit or 8-bit), AO, 16-bit
@@ -173,6 +243,19 @@ Two ways, and they combine:
 - **Engine Set** writes the maps again into a sub-folder with one engine's names and packing: Unreal
   (`T_Name_BC`, `_N` DirectX, `_ORM`), Unity URP / Built-in (`_BaseMap`, `_Normal`, `_MetallicSmoothness`,
   `_Occlusion`), Unity HDRP (`_MaskMap`), Godot / glTF (`_albedo`, `_normal`, `_orm`).
+- **Keep Blender Responsive** (on by default) bakes each map as one of Blender's background bake jobs. You can
+  keep working, the Bake section shows which map is being baked and how far the set is, Esc cancels the map in
+  work and the Stop button ends the set after it. A cancelled bake changes nothing. Do not edit the objects being
+  baked meanwhile. Switch it off to bake in one go with Blender waiting, as before.
+- **Device**: Automatic uses the GPU when Cycles has one set up under Preferences > System, else the CPU.
+- **Format**: PNG, TGA or TIFF. TGA is 8-bit only, so height and normal maps are 8-bit there.
+- **Bake onto Clean Mesh** (on by default): Shading Bevel, Gravity Streaks and Edge Attribute add faces that do
+  not change the surface. The maps are baked from the full object onto the mesh without them, so the bevel is in
+  the normal map, the streaks are in the colour and roughness maps, and the game-ready copy keeps your topology.
+- **Bake: Selected onto Active** is a high-poly to low-poly bake. Select the high-poly object(s), then the
+  low-poly mesh last, and bake: the sources' materials and shape are baked onto the low-poly's UV map. The
+  low-poly needs UVs but no material. **Ray Distance** is how far outside the low-poly the rays start; it must
+  reach past the high-poly surface (0 = 2 % of the object's size).
 - **Create Game-Ready Copy** keeps the baked mesh as `<name>_game` in the collection "Grit Game Assets": modifiers
   applied, one UV map, the baked image material. **Masks to Vertex Colors** also stores the masks in the colour
   attribute `GritMask`.
@@ -183,19 +266,38 @@ Two ways, and they combine:
   **Game UV Cuts: Seams + Sharp Edges** it cuts at your seams and at edges marked sharp.
 - `<name>_bake.json` next to the maps records the UV map, margin, texel density, file names and ID colours.
 
+### Mapping faces onto a trim sheet
+
+Trims & Pipes > **Fit to Trim Strip** lays the selected faces onto one strip of a trim sheet. Each UV island is
+turned so that its long side runs along the strip, scaled to the strip's height and moved to its start. The scale
+along the strip comes from the faces' real size and the **Sheet Aspect**, so texels are square whatever the unwrap
+looked like, and the strip simply repeats along U. **Strip** picks the lower or upper row of a Grit sheet, or
+**Custom** with V Min and V Max for any strip of any sheet. **Unwrap + Fit** unwraps the selection first (Edit
+Mode). In the redo panel, **Turn 90°** runs the short side along the strip and **Flip** turns it upside down.
+
 ### More texture maps
+
+**Break Repetition** (Apply Hard-Surface Material and Add Imperfection Layer, on by default) mixes in a second
+copy of the imperfection map, turned, rescaled and shifted, through a noise mask, so the 1K maps do not show their
+tiling on large surfaces. It costs one more texture lookup; set it to 0 to switch it off.
 
 Point Preferences > Add-ons > Grit > **Extra Texture Folder** at the `imperfections` folder of
 [sandner-art/textures](https://github.com/sandner-art/textures). Bundled maps that a material uses are packed into
 the .blend (preference **Pack Bundled Textures**), so the file renders on machines without Grit.
 
-## Known limits (0.7.0)
+## Known limits (0.9.0)
 
+- Not run in a live Blender window by the author of this version: the background bake (the tests stand in for
+  Blender's bake job), GPU baking (no GPU on the test machines), and the panels as drawn on screen, click-to-place
+  and the file browser of Import Decals. If a bake does not start or does not finish, switch **Keep Blender
+  Responsive** off; that path is the one all bake tests use.
 - Brushed-metal streaks only show in Cycles (EEVEE has no anisotropy).
-- The bake runs on the CPU and blocks the interface until it is done. It always bakes the object onto itself;
-  there is no high-poly to low-poly bake.
-- Maps are written as PNG. There are no UDIM tiles.
-- The bundled maps are 1K and repeat on large surfaces. Use larger maps from the Extra Texture Folder there.
+- There are no UDIM tiles: one texture set per bake.
+- Selected onto Active uses a ray distance, not a cage mesh. Where the low-poly has hard edges far from the
+  high-poly surface, raise Ray Distance or add a bevel to the low-poly's shading.
+- Shading Bevel: the silhouette stays sharp, as with any normal-only bevel. The width is limited by the size of
+  each face, so it steps where a large and a small face share an edge.
+- Erode Edges, Panel Cells and Greebles change the surface, so their faces stay in the game-ready copy.
 - **Vary per Object** stores a seed on each object. A duplicate inherits the seed of its source, so run it again
   after duplicating.
 - Changing the decal order rebuilds the decals. They then sit above weathering layers that were added after them.
@@ -205,13 +307,13 @@ the .blend (preference **Pack Bundled Textures**), so the file renders on machin
   replacing its image).
 - On a strongly curved surface with an inner wall close behind it, the automatic decal depth stops at the wall and
   can clip the decal's edges. Set Depth by hand there.
-- Trim sheets exist for pipes and cables only, and there is no tool that maps arbitrary faces onto a trim sheet.
-- The tests drive every feature without a window. The panel layout on screen, click-to-place and the file
-  browser of Import Decals are not covered by them.
+- Grit generates trim sheets for pipes and cables only. Fit to Trim Strip works with any sheet, but it places
+  islands that are already unwrapped; it does not cut or straighten them.
 - Scenes made with Surface Forge 0.3 (Grit's earlier name) keep their `SF ...` node groups, which Grit does not
   recognise. Re-apply the material.
-- extensions.blender.org requires CC0 for bundled assets. The bundled maps are CC BY-SA 4.0, so Grit cannot be
-  listed there as it is.
+- Grit is not on extensions.blender.org yet. Its licences fit the rules there (GPL-3.0-or-later code, CC0
+  assets); the listing still needs a submission and a review.
+- The screenshots in this README are renders. There is no screenshot of the panel.
 
 ## Reporting bugs
 
@@ -221,11 +323,10 @@ versions, the message Grit reported, and a small .blend if you can.
 ## Tested versions
 
 `tests/smoke_test.py` registers the add-on and drives every feature once, bakes included, and compares baked
-pixels with what the feature should produce. 33 checks pass on:
+pixels with what the feature should produce. 42 checks pass on:
 
 | Blender | How |
 |---|---|
-| 4.2.0 LTS | `bpy` 4.2.0 from PyPI, Python 3.11, Linux |
 | 4.5.17 LTS | `bpy` 4.5.17 from PyPI, Python 3.11, Linux |
 | 5.2.5 LTS | `bpy` 5.2.5 from PyPI, Python 3.13, Linux |
 
@@ -249,13 +350,14 @@ base_materials.py       procedural base materials
 decals.py               decal projection, settings, tools
 decal_lib.py            decal library: bundled atlas, decal folder, imported images
 geo_groups.py, geo_v02.py   Geometry Nodes groups
+geo_bevel.py            Shading Bevel
 trim.py                 trim sheets and Pipe Run
 bake.py                 PBR bake, engine sets, shared sets, game-ready copies
 uvtools.py              UV checks, Game UV, packing
 seamless.py             Make Seamless
 library.py              imperfection map library
-nodeutils.py            node building helpers (4.2 to 5.x differences)
-textures/               bundled maps (CC BY-SA 4.0)
+nodeutils.py            node building helpers (4.x to 5.x differences)
+textures/               bundled maps (CC0 1.0)
 tests/smoke_test.py     headless test of every feature
 tools/build.sh          build and validate the release zip
 tools/rename_from_surface_forge.py   one-off: rewrite old Surface Forge names in tests or scripts
@@ -270,5 +372,5 @@ Grit is free software: you can redistribute it and/or modify it under the terms 
 as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later
 version. It is distributed WITHOUT ANY WARRANTY. See `LICENSE` for the full text.
 
-The texture maps in `textures/` are from the "Surfaces & Imperfections" pack by Dan Sandner and are licensed
-CC BY-SA 4.0 (see `textures/LICENSE.txt`).
+The texture maps in `textures/` are by Dan Sandner, most of them from the "Surfaces & Imperfections" pack, and are
+dedicated to the public domain under CC0 1.0 (see `textures/LICENSE.txt`).

@@ -10,7 +10,7 @@ from bpy.props import (BoolProperty, EnumProperty, FloatProperty, IntProperty, P
 from . import library, materials, operators, ui, shader_groups, geo_groups, bake, seamless, weathering, trim, uvtools  # noqa: F401
 from . import decals, decal_lib, base_materials  # noqa: F401
 
-VERSION = (0, 7, 0)   # keep in sync with blender_manifest.toml
+VERSION = (0, 9, 0)   # keep in sync with blender_manifest.toml
 AUTHOR = "Dan Sandner"
 HOME = "https://github.com/sandner-art/grit"
 __author__ = AUTHOR
@@ -91,7 +91,35 @@ class GRIT_SceneSettings(bpy.types.PropertyGroup):
     bake_scope: EnumProperty(name="Bake", default="ACTIVE", items=[
         ("ACTIVE", "Active Object", "One texture set for the active object"),
         ("SELECTED", "Selected, Shared Set", "All selected objects into ONE texture set (a shared atlas): each "
-                                             "gets a game-ready copy, all copies share one baked material")])
+                                             "gets a game-ready copy, all copies share one baked material"),
+        ("HIGH_LOW", "Selected onto Active", "High-poly to low-poly: bake the other selected objects, with their "
+                                             "materials and their shape, onto the active object's UV map")])
+    bake_ray_distance: FloatProperty(
+        name="Ray Distance", default=0.0, min=0.0, soft_max=1.0, subtype="DISTANCE", unit="LENGTH",
+        description="Selected onto Active: how far outside the active object the rays start. It must reach past "
+                    "the high-poly surface. 0 = 2 % of the object's size")
+    bake_file_format: EnumProperty(name="Format", default="PNG", items=[
+        ("PNG", "PNG", "8-bit; height and (optionally) normal maps 16-bit"),
+        ("TARGA", "TGA", "8-bit only: height and normal maps are written 8-bit too"),
+        ("TIFF", "TIFF", "8-bit; height and (optionally) normal maps 16-bit")],
+        description="File format of the baked maps")
+    bake_device: EnumProperty(name="Device", default="AUTO", items=[
+        ("AUTO", "Automatic", "The GPU when Cycles has one set up (Preferences > System), else the CPU"),
+        ("GPU", "GPU", "Bake on the GPU set up for Cycles"),
+        ("CPU", "CPU", "Bake on the CPU")],
+        description="Where Cycles bakes. The GPU is usually several times faster; very large maps can exceed "
+                    "its memory")
+    bake_background: BoolProperty(
+        name="Keep Blender Responsive", default=True,
+        description="Bake each map as a background job: the interface stays usable, the progress is shown here "
+                    "and Esc cancels. Do not edit the objects being baked meanwhile. Off: Blender waits until "
+                    "all maps are done")
+    bake_clean_mesh: BoolProperty(
+        name="Bake onto Clean Mesh", default=True,
+        description="Leave Grit's helper faces out of the baked mesh: the strips of Shading Bevel and the "
+                    "subdivision of Gravity Streaks and Edge Attribute. The maps are baked from the full object "
+                    "onto the mesh without them, so the bevel ends up in the normal map and the game-ready copy "
+                    "keeps your topology. Off: the object is baked onto itself, helper faces included")
     bake_set_name: StringProperty(name="Set Name", default="Set", description="File prefix of a shared texture set")
     uv_seam_mode: EnumProperty(name="Game UV Cuts", default="ANGLE", items=[
         ("ANGLE", "By Angle", "Smart UV Project by angle; your seams and sharp marks are not read"),
@@ -128,6 +156,14 @@ class GRIT_SceneSettings(bpy.types.PropertyGroup):
     trim_resolution: EnumProperty(name="Trim Size", default="1024", items=[
         (str(r), f"{2 * r} x {r}", "") for r in (256, 512, 1024, 2048)])
     trim_output: StringProperty(name="Trim Output", subtype="DIR_PATH", default="//trims/", **_REL)
+    trim_fit_row: EnumProperty(name="Strip", default="WRAP", items=[
+        ("WRAP", "Lower Row", "The lower half of a Grit trim sheet (pipes, cables: the wrap row)"),
+        ("CARD", "Upper Row", "The upper half of a Grit trim sheet (the flat card row)"),
+        ("CUSTOM", "Custom", "Any strip of any trim sheet: set its lower and upper edge")])
+    trim_fit_v_min: FloatProperty(name="V Min", default=0.0, min=0.0, max=1.0, description="Lower edge of the strip")
+    trim_fit_v_max: FloatProperty(name="V Max", default=0.25, min=0.0, max=1.0, description="Upper edge of the strip")
+    trim_fit_aspect: FloatProperty(name="Sheet Aspect", default=2.0, min=0.01, soft_max=8.0,
+                                   description="Width / height of the trim sheet image. Grit's sheets are 2")
     # v0.3
     bake_emission: BoolProperty(name="Emission", default=False, description="Also bake an emission map (HDR peak "
                                 "stored as the emission strength)")
@@ -173,12 +209,18 @@ def register():
     bpy.types.Material.grit_wear_role = EnumProperty(
         name="Wear Role", items=materials.WEAR_ROLES, default="AUTO",
         description="How Grit wears this material with 'Apply to All Materials'")
+    # progress of a running bake: not saved with the file, not part of undo
+    bpy.types.WindowManager.grit_bake_status = StringProperty(options={"SKIP_SAVE"})
+    bpy.types.WindowManager.grit_bake_progress = FloatProperty(min=0.0, max=1.0, options={"SKIP_SAVE"})
 
 
 def unregister():
     del bpy.types.Scene.grit
     del bpy.types.Object.grit_decal
     del bpy.types.Material.grit_wear_role
+    del bpy.types.WindowManager.grit_bake_status
+    del bpy.types.WindowManager.grit_bake_progress
+    operators._watch_bake(False)
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
     library.unregister()

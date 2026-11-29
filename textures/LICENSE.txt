@@ -1,6 +1,10 @@
-The images in this folder are from the "Surfaces & Imperfections" texture pack
-by Dan Sandner / sandner-art (https://github.com/sandner-art/textures) and are licensed under
-Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0):
-https://creativecommons.org/licenses/by-sa/4.0/
+The images in this folder and its sub-folders are by Dan Sandner / sandner-art. The imperfection and ornament maps
+come from the "Surfaces & Imperfections" texture pack (https://github.com/sandner-art/textures).
+
+They are dedicated to the public domain under Creative Commons Zero 1.0 Universal (CC0 1.0):
+https://creativecommons.org/publicdomain/zero/1.0/
+
+Copies distributed with Grit 0.7.1 and earlier were published under CC BY-SA 4.0; that licence still applies to
+those copies as well.
 
 The add-on source code (*.py) is licensed under GPL-3.0-or-later.

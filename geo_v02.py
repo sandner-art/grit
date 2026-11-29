@@ -236,6 +236,7 @@ def gravity_streaks():
     b.add_input("Streak Width", F, 0.05, 0.0001, 10.0, "DISTANCE")
     b.add_input("Anisotropy", F, 0.12, 0.01, 1.0, "FACTOR", "Vertical squash of the nearest-source search")
     b.add_input("Seed", I_, 0)
+    b.add_input("Keep Shading", "NodeSocketBool", True, description=gg.KEEP_SHADING_TIP)
     b.add_output("Geometry", G)
     gi, go = b.io()
     I = lambda n: sock(gi.outputs, n)
@@ -255,8 +256,7 @@ def gravity_streaks():
     # per-source strength for breakup
     src = _store(b, src, "grit_src_w", _random(b, "FLOAT", I("Seed"), Min=0.35, Max=1.0), "FLOAT", "POINT")
     nsrc = sock(b.node("GeometryNodeAttributeDomainSize", component="POINTCLOUD", inputs={"Geometry": src}).outputs, "Point Count")
-    sub = b.node("GeometryNodeSubdivideMesh", inputs={"Mesh": mesh, "Level": I("Subdivide")})
-    geo = sock(sub.outputs, "Mesh")
+    geo = gg.subdivide_keep_shading(b, mesh, I("Subdivide"), I("Keep Shading"))
     aniso = b.comb_xyz(1.0, 1.0, I("Anisotropy"))
     sq = b.node("GeometryNodeTransform"); b.link(src, sq.inputs[0]); b.link(aniso, sock(sq.inputs, "Scale"))
     pos = _pos(b)
@@ -282,6 +282,7 @@ def gravity_streaks():
     geo = _store(b, geo, gg.STREAK_ATTR, streak)
     geo = _store(b, geo, gg.SRC_DIST_ATTR, b.vmath("LENGTH", d))
     b.link(geo, sock(go.inputs, "Geometry"))
+    gg.reorder_users(ng)
     return ng
 
 

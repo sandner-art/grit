@@ -49,6 +49,49 @@ def box_image_node(nt, image, loc, scale=1.0, rotation=0.0, blend=0.25):
     return tex, mp
 
 
+def break_repetition(nt, tex, mapping, amount=1.0, patch_size=1.5):
+    """Hide the tiling of a box-projected map: a second copy of it, turned, rescaled and shifted, replaces the
+    first in large soft patches (a noise mask), so the same detail never lines up in a grid. Costs a second
+    texture lookup. Returns the colour socket to use instead of tex.outputs['Color']."""
+    x, y = tex.location
+    mp2 = nt.nodes.new("ShaderNodeMapping")
+    mp2.location = (mapping.location[0], y - 420)
+    mp2.label = "Grit Repetition Breaker"
+    sc = mapping.inputs["Scale"].default_value[0]
+    rot = mapping.inputs["Rotation"].default_value
+    mp2.inputs["Scale"].default_value = (sc * 0.731, sc * 0.731, sc * 0.731)
+    mp2.inputs["Rotation"].default_value = (rot[0] + 0.35, rot[1] + 0.2, rot[2] + 2.117)
+    mp2.inputs["Location"].default_value = (3.37, 1.71, 5.13)
+    src = mapping.inputs["Vector"].links[0].from_socket
+    nt.links.new(src, mp2.inputs["Vector"])
+    tex2 = nt.nodes.new("ShaderNodeTexImage")
+    tex2.location = (x, y - 420)
+    tex2.image = tex.image
+    tex2.projection, tex2.projection_blend, tex2.interpolation = tex.projection, tex.projection_blend, tex.interpolation
+    nt.links.new(mp2.outputs["Vector"], tex2.inputs["Vector"])
+    noise = nt.nodes.new("ShaderNodeTexNoise")
+    noise.location = (x, y - 760)
+    noise.noise_dimensions = "3D"
+    noise.inputs["Scale"].default_value = 1.0 / max(patch_size, 1e-3)
+    noise.inputs["Detail"].default_value = 2.0
+    nt.links.new(src, noise.inputs["Vector"])
+    ramp = nt.nodes.new("ShaderNodeMapRange")
+    ramp.location = (x + 180, y - 760)
+    ramp.interpolation_type = "SMOOTHSTEP"
+    ramp.inputs["From Min"].default_value, ramp.inputs["From Max"].default_value = 0.42, 0.58
+    ramp.inputs["To Max"].default_value = amount
+    nt.links.new(noise.outputs[0], ramp.inputs["Value"])
+    mix = nt.nodes.new("ShaderNodeMix")
+    mix.data_type = "RGBA"
+    mix.location = (x + 360, y - 420)
+    mix.label = "Grit Repetition Mix"
+    nt.links.new(ramp.outputs[0], mix.inputs[0])
+    a, b_ = [i for i in mix.inputs if i.type == "RGBA"][:2]
+    nt.links.new(tex.outputs["Color"], a)
+    nt.links.new(tex2.outputs["Color"], b_)
+    return [o for o in mix.outputs if o.type == "RGBA"][0]
+
+
 def add_height(nt, bsdf, height_socket, distance=0.02, strength=0.7):
     """Add a height signal into the Bump node that feeds the Principled normal (create it if missing)."""
     ninp = bsdf.inputs["Normal"]
@@ -93,13 +136,16 @@ def _edge_attr_nodes(nt, grp, loc):
 # ---------------------------------------------------------------------------------------------
 
 def add_imperfection_layer(obj, map_path, scale=1.0, rotation=0.0, blend=0.25, strength=1.0, color_overlay=0.0,
-                           dust=None, smudge=None, height=None):
+                           dust=None, smudge=None, height=None, break_tiling=0.0):
+    """break_tiling (0..1): how much of a second, differently placed copy of the map is mixed in to hide its
+    repetition on large surfaces (see break_repetition)."""
     mat, bsdf, _out = ensure_material(obj)
     nt = mat.node_tree
     grp = _group_node(nt, sg.imperfection_mixer(), (bsdf.location[0] - 450, bsdf.location[1] + 200), "Imperfection Mixer")
     img = library.load_image(map_path, "sRGB" if color_overlay > 0 else NONCOLOR)
-    tex, _ = box_image_node(nt, img, (grp.location[0] - 320, grp.location[1]), scale, rotation, blend)
-    nt.links.new(tex.outputs["Color"], sock(grp.inputs, "Mask"))
+    tex, mapping = box_image_node(nt, img, (grp.location[0] - 520, grp.location[1]), scale, rotation, blend)
+    color = break_repetition(nt, tex, mapping, break_tiling) if break_tiling > 0.0 else tex.outputs["Color"]
+    nt.links.new(color, sock(grp.inputs, "Mask"))
     _set(nt, sock(grp.inputs, "Base Color"), source_of(bsdf.inputs["Base Color"]))
     _set(nt, sock(grp.inputs, "Roughness"), source_of(bsdf.inputs["Roughness"]))
     sock(grp.inputs, "Strength").default_value = strength
@@ -218,23 +264,57 @@ def add_weathering(obj, kind, amount=None, scale=None, seed=None, color=None, ma
     return grp
 
 
-def order_modifiers(obj):
-    """Keep Grit GN modifiers in a working order after whatever the user has:
-    other modifiers / Greebles -> Erode Edges -> Panel Cells -> Edge Distance / Edge Attribute -> Gravity Streaks.
-    (Edge data must see the final shape; streaks subdivide last and interpolate the corner distances.)"""
-    rank = {gg.NG_ERODE: 1, gg.NG_PANEL_CELLS: 2, gg.NG_EDGE_DIST: 3, gg.NG_EDGE_ATTR: 3, gg.NG_STREAKS: 4}
+_RANK = {gg.NG_ERODE: 1, gg.NG_PANEL_CELLS: 2, gg.NG_EDGE_DIST: 3, gg.NG_BEVEL: 4, gg.NG_EDGE_ATTR: 5, gg.NG_STREAKS: 6}
 
-    def r(md):
-        if md.type == "NODES" and md.node_group:
-            for k, v in rank.items():
-                if md.node_group.name.startswith(k):
-                    return v
-        return 0
-    want = sorted(obj.modifiers, key=lambda md: r(md))   # stable: user order kept within a rank
+
+def _rank(md):
+    if md.type == "NODES" and md.node_group:
+        for k, v in _RANK.items():
+            if md.node_group.name.startswith(k):
+                return v
+    return 0
+
+
+def _wanted_order(obj):
+    """Modifier order Grit needs, and which of them it pins.
+
+    other modifiers -> Erode Edges -> Panel Cells | pinned: the user's pinned ones ('Smooth by Angle') -> Edge
+    Distance -> Shading Bevel -> Edge Attribute -> Gravity Streaks.
+
+    Edge data must see the final shape, and the two that subdivide (Edge Attribute, Gravity Streaks) keep the
+    shading by reading the normals 'Smooth by Angle' produced, so they must come after it. Shading Bevel reads
+    those normals too. It comes after Edge Distance, whose per-face data it carries over to its own faces, and
+    before the two that subdivide, because its width is limited by the size of the faces it finds. Blender keeps a pinned
+    modifier ('Pin to Last', which Shade Auto Smooth sets) behind every unpinned one, so Grit's edge modifiers are
+    pinned too; that is the only way to get behind it."""
+    mods = list(obj.modifiers)
+    pin = [md for md in mods if _rank(md) >= 3]
+    pinned = [md for md in mods if md not in pin and getattr(md, "use_pin_to_last", False)]
+    free = [md for md in mods if md not in pin and md not in pinned]
+    want = sorted(free, key=_rank) + pinned + sorted(pin, key=_rank)     # sorts are stable: user order is kept
+    return want, pin
+
+
+def modifier_order_ok(obj):
+    """False when a Grit edge modifier is not where it has to be (e.g. it still sits before 'Smooth by Angle')."""
+    want, pin = _wanted_order(obj)
+    return list(obj.modifiers) == want and all(getattr(md, "use_pin_to_last", True) for md in pin)
+
+
+def order_modifiers(obj):
+    """Put Grit's Geometry Nodes modifiers where they work (see _wanted_order). Returns True if anything moved."""
+    want, pin = _wanted_order(obj)
+    changed = False
+    for md in pin:
+        if hasattr(md, "use_pin_to_last") and not md.use_pin_to_last:
+            md.use_pin_to_last = True
+            changed = True
     for i, md in enumerate(want):
         cur = list(obj.modifiers).index(md)
         if cur != i:
             obj.modifiers.move(cur, i)
+            changed = True
+    return changed
 
 
 def _find_mod(obj, ng_name):
@@ -242,6 +322,31 @@ def _find_mod(obj, ng_name):
         if m.type == "NODES" and m.node_group and m.node_group.name.startswith(ng_name):
             return m
     return None
+
+
+def shading_bevel_modifier(obj):
+    return _find_mod(obj, gg.NG_BEVEL)
+
+
+def add_shading_bevel_modifier(obj, **inputs):
+    """Bevel from normals alone (geo_bevel.py). Returns the modifier, or None on Blender older than 4.5.
+    The object's UV maps (active render one first, three at most) are named on the modifier so they stay in place
+    on the new faces; call again after adding or renaming UV maps."""
+    group = gg.shading_bevel()
+    if group is None:
+        return None
+    mod = _find_mod(obj, gg.NG_BEVEL)
+    if mod is None:
+        mod = gg.add_modifier(obj, group, "Grit Shading Bevel")
+    from .geo_bevel import UV_INPUTS
+    layers = sorted(obj.data.uv_layers, key=lambda l: not l.active_render)
+    names = [l.name for l in layers][:len(UV_INPUTS)]
+    for key, name in zip(UV_INPUTS, names + [""] * len(UV_INPUTS)):
+        gg.set_modifier_input(mod, key, name)
+    for k, v in inputs.items():
+        gg.set_modifier_input(mod, k, v)
+    order_modifiers(obj)
+    return mod
 
 
 def add_edge_distance_modifier(obj, **inputs):
@@ -374,8 +479,9 @@ EDGE_MODES = (("DISTANCE", "Edge Distance (v0.2)", "Exact per-corner edge/cavity
 
 def apply_hard_surface(obj, preset="SCIFI_HULL", imperf_path=None, edge_attribute=True, new_material=True,
                        imperf_scale=1.0, panel_scale=None, paint=None, edge_mode="DISTANCE", layers=True,
-                       geometry_effects=True, all_materials=False, material_border=True):
+                       geometry_effects=True, all_materials=False, material_border=True, break_tiling=0.0):
     """One-click material. edge_attribute=False is the v0.1 way of saying edge_mode='NONE'.
+    break_tiling (v0.9): hide the repetition of the imperfection map (see break_repetition).
     layers: add the preset's weathering stack; geometry_effects: add the preset's GN effects (streaks / erode).
     all_materials (v0.3): keep every material slot and inject the preset's wear stack into each one instead of
     replacing the active material (see apply_to_all_materials)."""
@@ -383,7 +489,7 @@ def apply_hard_surface(obj, preset="SCIFI_HULL", imperf_path=None, edge_attribut
         return apply_to_all_materials(obj, preset, imperf_path=imperf_path, imperf_scale=imperf_scale,
                                       panel_scale=panel_scale, edge_mode=("NONE" if not edge_attribute else edge_mode),
                                       layers=layers, geometry_effects=geometry_effects,
-                                      material_border=material_border)
+                                      material_border=material_border, break_tiling=break_tiling)
     cfg = PRESETS[preset]
     if not edge_attribute:
         edge_mode = "NONE"
@@ -416,7 +522,7 @@ def apply_hard_surface(obj, preset="SCIFI_HULL", imperf_path=None, edge_attribut
         add_scifi_panels(obj, scale=panel_scale or cfg["panel_scale"], vents=cfg["vents"])
     path = imperf_path or library.default_map(cfg["imperf"], "imperfection")
     add_imperfection_layer(obj, path, scale=imperf_scale, color_overlay=cfg["overlay"],
-                           strength=1.0, dust=cfg.get("dust"), smudge=cfg.get("smudge"))
+                           strength=1.0, dust=cfg.get("dust"), smudge=cfg.get("smudge"), break_tiling=break_tiling)
     if layers:
         for kind, kw in cfg.get("layers", ()):
             kw = dict(kw)
@@ -592,7 +698,7 @@ def add_edge_wear_role(obj, preset_metal=(0.72, 0.72, 0.74, 1.0), wear=0.5, use_
 
 def apply_to_all_materials(obj, preset="SCIFI_HULL", imperf_path=None, imperf_scale=1.0, panel_scale=None,
                            edge_mode="DISTANCE", layers=True, geometry_effects=True, material_border=True,
-                           only_material=None):
+                           only_material=None, break_tiling=0.0):
     """Keep every material's own colour/roughness/metallic and stack the preset's wear on each one.
     All Grit masks use object-space noise or mesh attributes with shared seeds, so chips, grime, dust and rust
     continue across material borders. material_border: borders between materials also count as worn edges
@@ -609,7 +715,7 @@ def apply_to_all_materials(obj, preset="SCIFI_HULL", imperf_path=None, imperf_sc
             if cfg["panels"]:
                 add_scifi_panels(obj, scale=panel_scale or cfg["panel_scale"], vents=cfg["vents"])
         add_imperfection_layer(obj, path, scale=imperf_scale, color_overlay=0.0, strength=1.0,
-                               dust=cfg.get("dust"), smudge=cfg.get("smudge"))
+                               dust=cfg.get("dust"), smudge=cfg.get("smudge"), break_tiling=break_tiling)
         if layers:
             for kind, kw in cfg.get("layers", ()):
                 kw = dict(kw)

@@ -1079,6 +1079,814 @@ def layers_and_decals_work_on_trim_materials():
     assert_links_valid()
 
 
+def _mod_inputs(md):
+    """{input name: value} of a Geometry Nodes modifier (4.x and 5.x)."""
+    out = {}
+    for it in md.node_group.interface.items_tree:
+        if getattr(it, "item_type", "") == "SOCKET" and it.in_out == "INPUT" and it.socket_type != "NodeSocketGeometry":
+            props = getattr(md, "properties", None)
+            if props is not None and hasattr(props, "inputs"):
+                v = getattr(getattr(props.inputs, it.identifier, None), "value", None)
+            else:
+                v = md.get(it.identifier)
+            out[it.name] = round(v, 4) if isinstance(v, float) else v
+    return out
+
+
+@check
+def upgrade_keeps_materials_and_modifiers():
+    """A newer Grit rebuilds its node groups inside old files. Existing materials must stay wired, and modifiers
+    must keep their settings (before 0.7.1 the rebuild disconnected and zeroed all of it)."""
+    o = cube("Old")
+    assert OPS().apply_hard_surface(preset="RUSTED_INDUSTRIAL") == {"FINISHED"}
+    e = mod.decals.place_at(o, "CENTER", cell=0, wear_through=0.4)
+    mat = o.active_material
+    streaks = next(m for m in o.modifiers if m.node_group and m.node_group.name.startswith(mod.geo_groups.NG_STREAKS))
+    mod.geo_groups.set_modifier_input(streaks, "Streak Length", 1.23)
+    mod.geo_groups.set_modifier_input(streaks, "Subdivide", 2)
+
+    def snapshot():
+        nodes = {}
+        for n in mat.node_tree.nodes:
+            if n.bl_idname == "ShaderNodeGroup" and n.node_tree:
+                nodes[n.name] = ([i.identifier for i in n.inputs if i.is_linked], [x.identifier for x in n.outputs if x.is_linked],
+                                 {i.name: round(i.default_value, 4) for i in n.inputs if i.type == "VALUE" and not i.is_linked})
+        return len(mat.node_tree.links), nodes, {m.name: _mod_inputs(m) for m in o.modifiers if m.type == "NODES"}
+    before = snapshot()
+    # make the groups look like an older version: lower version tag, and without the inputs added since
+    dropped = {mod.decals.NG_DECAL_BLEND: ("Wear Scale", "Color Mix", "Fade"), mod.geo_groups.NG_STREAKS: ("Keep Shading",)}
+    for ng in bpy.data.node_groups:
+        ng["grit_version"] = 1
+        for prefix, names in dropped.items():
+            if ng.name.startswith(prefix):
+                for it in [i for i in ng.interface.items_tree if getattr(i, "item_type", "") == "SOCKET" and i.name in names]:
+                    ng.interface.remove(it)
+    assert OPS().rebuild_groups() == {"FINISHED"}
+    bpy.context.view_layer.update()
+    after = snapshot()
+    assert after[0] == before[0], f"material links {before[0]} -> {after[0]}"
+    for name, (ins, outs, vals) in before[1].items():
+        a_ins, a_outs, a_vals = after[1][name]
+        assert (a_ins, a_outs) == (ins, outs), f"{name}: links changed"
+        diff = {k: (v, a_vals.get(k)) for k, v in vals.items() if a_vals.get(k) != v}
+        assert not diff, f"{name}: values changed {diff}"
+    for name, vals in before[2].items():
+        diff = {k: (v, after[2][name].get(k)) for k, v in vals.items() if after[2][name].get(k) != v}
+        assert not diff, f"modifier {name}: settings changed {diff}"
+    assert after[2][streaks.name]["Streak Length"] == 1.23 and after[2][streaks.name]["Subdivide"] == 2
+    p = mod.decals.get_decal_params(e)                           # the inputs that were 'new' carry their defaults
+    assert p["wear_scale"] == 1.0 and p["color_mix"] == 1.0 and p["fade"] == 0.0 and abs(p["wear_through"] - 0.4) < 1e-6, p
+    assert after[2][streaks.name]["Keep Shading"] is True, after[2][streaks.name]
+    blend = next(g for g in bpy.data.node_groups if g.name.startswith(mod.decals.NG_DECAL_BLEND))
+    fresh = [i.name for i in blend.interface.items_tree if getattr(i, "item_type", "") == "SOCKET" and i.in_out == "INPUT"]
+    assert fresh.index("Wear Scale") < fresh.index("Tint"), "sockets are listed in the declared order after a rebuild"
+    assert_links_valid()
+
+
+def _eval_copy(o):
+    dg = bpy.context.evaluated_depsgraph_get()
+    dg.update()
+    return bpy.data.meshes.new_from_object(o.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+
+
+def _shading_deviation(ref, test):
+    """(max, mean) angle in degrees between test's corner normals and the normal `ref` is shaded with at the same
+    place (ref's corner normals, interpolated over its render triangles)."""
+    import numpy as np
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    from mathutils.interpolate import poly_3d_calc
+
+    def cn(me):
+        a = np.empty(len(me.loops) * 3, np.float32)
+        me.corner_normals.foreach_get("vector", a)
+        return a.reshape(-1, 3)
+    rn, tn = cn(ref), cn(test)
+    ref.calc_loop_triangles()
+    verts = [v.co.copy() for v in ref.vertices]
+    tris = [tuple(t.vertices) for t in ref.loop_triangles]
+    tri_loops = [tuple(t.loops) for t in ref.loop_triangles]
+    bvh = BVHTree.FromPolygons(verts, tris)
+    out = []
+    for p in test.polygons:
+        c = p.center
+        for li in p.loop_indices:
+            co = test.vertices[test.loops[li].vertex_index].co
+            loc, _n, idx, _d = bvh.find_nearest(co + (c - co) * 0.02)       # just inside this face
+            w = poly_3d_calc([verts[i] for i in tris[idx]], loc)
+            n = sum((Vector(rn[l]) * wi for l, wi in zip(tri_loops[idx], w)), Vector()).normalized()
+            out.append(np.degrees(np.arccos(np.clip(n.dot(Vector(tn[li]).normalized()), -1.0, 1.0))))
+    out = np.array(out)
+    return float(out.max()), float(out.mean())
+
+
+def _smooth_by_angle(o, angle=0.5236):
+    """Stand-in for Blender's 'Smooth by Angle' modifier (the asset is not loaded without a window): edges
+    sharper than `angle` are marked sharp, and the modifier is pinned to the end like the real one."""
+    ng = bpy.data.node_groups.get("Smooth by Angle")
+    if ng is None:
+        ng = bpy.data.node_groups.new("Smooth by Angle", "GeometryNodeTree")
+        ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+        ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+        gi, go = ng.nodes.new("NodeGroupInput"), ng.nodes.new("NodeGroupOutput")
+        ea = ng.nodes.new("GeometryNodeInputMeshEdgeAngle")
+        cmp_ = ng.nodes.new("ShaderNodeMath")
+        cmp_.operation = "LESS_THAN"
+        cmp_.inputs[1].default_value = angle
+        ss = ng.nodes.new("GeometryNodeSetShadeSmooth")
+        ss.domain = "EDGE"
+        ng.links.new(ea.outputs["Unsigned Angle"], cmp_.inputs[0])
+        ng.links.new(gi.outputs[0], ss.inputs["Geometry"])
+        ng.links.new(cmp_.outputs[0], ss.inputs["Shade Smooth"])
+        ng.links.new(ss.outputs[0], go.inputs[0])
+    md = o.modifiers.new("Smooth by Angle", "NODES")
+    md.node_group = ng
+    md.use_pin_to_last = True
+    return md
+
+
+def _drum(name, smooth_by_angle=True):
+    bpy.ops.mesh.primitive_cylinder_add(vertices=32, radius=1.0, depth=1.4)
+    o = bpy.context.active_object
+    o.name = name
+    for p in o.data.polygons:
+        p.use_smooth = True
+    if smooth_by_angle:
+        _smooth_by_angle(o)
+    return o
+
+
+@check
+def subdividing_modifiers_keep_the_shading():
+    M, G = mod.materials, mod.geo_groups
+    for adder, label in ((lambda ob: M.add_streak_modifier(ob, subdivide=3), "Gravity Streaks"),
+                         (lambda ob: M.add_edge_attribute_modifier(ob, subdivide=3), "Edge Attribute")):
+        for sba in (True, False):                                 # auto smooth, and plain Shade Smooth
+            o = _drum(f"{label} {sba}", sba)
+            ref = _eval_copy(o)
+            md = adder(o)
+            names = [m.name for m in o.modifiers]
+            assert M.modifier_order_ok(o) and md.use_pin_to_last, names
+            if sba:
+                assert names.index("Smooth by Angle") < names.index(md.name), f"Grit must come after it: {names}"
+            got = _eval_copy(o)
+            assert len(got.polygons) > 20 * len(ref.polygons), "the modifier still subdivides"
+            mx, mean = _shading_deviation(ref, got)
+            if G.HAS_SET_NORMAL:
+                assert mx < 2.5 and mean < 0.3, f"{label}, Smooth by Angle {sba}: shading changed by {mx:.2f} / {mean:.3f} deg"
+                G.set_modifier_input(md, "Keep Shading", False)
+                o.update_tag()
+                off = _shading_deviation(ref, _eval_copy(o))
+                assert off[0] > 3.5, f"Keep Shading off gives the facet look ({off})"
+                G.set_modifier_input(md, "Keep Shading", True)
+            else:
+                assert mx > 3.5, "Blender 4.2 cannot set normals in Geometry Nodes: the facet look is expected"
+            if sba:                                                 # a modifier the user adds later stays in front
+                o.modifiers.new("Bevel", "BEVEL")
+                names = [m.name for m in o.modifiers]
+                assert names.index("Bevel") < names.index("Smooth by Angle") < names.index(md.name), names
+                assert M.modifier_order_ok(o)
+    # the layout of the reported file: Grit's modifier unpinned, in front of a pinned Smooth by Angle
+    o = _drum("Reported")
+    ref = _eval_copy(o)
+    md = G.add_modifier(o, G.edge_attribute(), "Grit Edge Attribute")
+    G.set_modifier_input(md, "Subdivide", 3)
+    assert [m.name for m in o.modifiers] == ["Grit Edge Attribute", "Smooth by Angle"] and not M.modifier_order_ok(o)
+    bpy.context.view_layer.objects.active = o
+    assert OPS().order_modifiers() == {"FINISHED"}
+    assert [m.name for m in o.modifiers] == ["Smooth by Angle", "Grit Edge Attribute"] and M.modifier_order_ok(o)
+    if G.HAS_SET_NORMAL:
+        assert _shading_deviation(ref, _eval_copy(o))[0] < 2.5
+    # flat-shaded objects stay flat
+    c = cube("Flat")
+    ref = _eval_copy(c)
+    M.add_streak_modifier(c, subdivide=2)
+    assert _shading_deviation(ref, _eval_copy(c))[0] < 0.5
+    if bpy.app.version >= (5, 0, 0):                                # the real operator, run AFTER Grit's modifier
+        o = _drum("Real", smooth_by_angle=False)
+        md = M.add_streak_modifier(o, subdivide=3)
+        bpy.context.view_layer.objects.active = o
+        o.select_set(True)
+        if bpy.ops.object.shade_auto_smooth() == {"FINISHED"}:
+            names = [m.name for m in o.modifiers]
+            assert names.index(md.name) == len(names) - 1 and M.modifier_order_ok(o), f"Blender put it in front: {names}"
+            md.show_viewport = False
+            ref = _eval_copy(o)
+            md.show_viewport = True
+            assert _shading_deviation(ref, _eval_copy(o))[0] < 2.5
+
+
+def _open_edges(me):
+    import bmesh
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    n = sum(1 for e in bm.edges if len(e.link_faces) != 2)
+    area = sum(f.calc_area() for f in bm.faces)
+    bm.free()
+    return n, area
+
+
+def _corner_normals(me):
+    import numpy as np
+    a = np.empty(len(me.loops) * 3, np.float32)
+    me.corner_normals.foreach_get("vector", a)
+    return a.reshape(-1, 3)
+
+
+def _bracket(name):
+    """L profile, extruded: one concave edge, two six-sided caps."""
+    import bmesh
+    me = bpy.data.meshes.new(name)
+    bm = bmesh.new()
+    prof = [(0, 0), (1.4, 0), (1.4, 0.5), (0.5, 0.5), (0.5, 1.4), (0, 1.4)]
+    lo = [bm.verts.new((x, -0.6, z)) for x, z in prof]
+    hi = [bm.verts.new((x, 0.6, z)) for x, z in prof]
+    bm.faces.new(lo)
+    bm.faces.new(hi[::-1])
+    for i in range(6):
+        bm.faces.new((lo[(i + 1) % 6], lo[i], hi[i], hi[(i + 1) % 6]))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(me)
+    bm.free()
+    o = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(o)
+    return o
+
+
+@check
+def shading_bevel_rounds_edges_and_keeps_the_shape():
+    import math
+    import numpy as np
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    M, G = mod.materials, mod.geo_groups
+    if not G.HAS_SET_NORMAL:                                    # Blender 4.2: no node to set normals
+        assert G.shading_bevel() is None and M.add_shading_bevel_modifier(cube("None")) is None
+        assert not OPS().add_shading_bevel.poll()
+        return
+    W = 0.2
+    o = cube("Bevel")
+    ref = _eval_copy(o)
+    md = M.add_shading_bevel_modifier(o, Width=W)
+    assert md.use_pin_to_last and M.modifier_order_ok(o)
+    assert G.get_modifier_input(md, "UV Map") == "UVMap" and abs(G.get_modifier_input(md, "Width") - W) < 1e-6
+    got = _eval_copy(o)
+    # per face: the inner face, 4 strips, 8 corner triangles; per cube: 8 + 24 edge points + 24 inner points
+    assert (len(got.vertices), len(got.polygons)) == (56, 78), (len(got.vertices), len(got.polygons))
+    opened, area = _open_edges(got)
+    assert opened == 0 and abs(area - 24.0) < 1e-4, f"the pieces must weld into the same closed surface: {opened}, {area}"
+    ref.calc_loop_triangles()
+    bvh = BVHTree.FromPolygons([v.co.copy() for v in ref.vertices], [tuple(t.vertices) for t in ref.loop_triangles])
+    assert max(bvh.find_nearest(v.co)[3] for v in got.vertices) < 1e-5, "every new point lies on the old surface"
+    cn = _corner_normals(got)
+    uv = got.uv_layers["UVMap"].data
+    ruv = ref.uv_layers["UVMap"].data
+    mask = got.attributes[G.BEVEL_ATTR].data
+    seen = set()
+    for p in got.polygons:
+        fn = Vector(p.normal)
+        rp = ref.polygons[ref.loop_triangles[bvh.find_nearest(p.center)[2]].polygon_index]
+        # the old face's UVs are an affine function of the position: UV = uv0 + a * (uv1 - uv0) + b * (uv3 - uv0)
+        c0, c1, c3 = (ref.vertices[rp.vertices[i]].co for i in (0, 1, 3))
+        u0, u1, u3 = (Vector(ruv[rp.loop_indices[i]].uv) for i in (0, 1, 3))
+        for li in p.loop_indices:
+            co = got.vertices[got.loops[li].vertex_index].co
+            a = (co - c0).dot(c1 - c0) / (c1 - c0).length_squared
+            bb = (co - c0).dot(c3 - c0) / (c3 - c0).length_squared
+            want = u0 + a * (u1 - u0) + bb * (u3 - u0)
+            assert (Vector(uv[li].uv) - want).length < 1e-5, f"UV moved: {tuple(uv[li].uv)} != {tuple(want)} at {tuple(co)}"
+            n = Vector(cn[li])
+            on_edge = sorted(abs(abs(x) - 1.0) < 1e-5 for x in co)      # how many coordinates sit on the cube's hull
+            k = sum(on_edge)
+            if k == 1:                                                  # inside the face: at least W from every edge
+                assert n.angle(fn) < 1e-3 and mask[li].value < 1e-4, "the inside of a face keeps its normal"
+                assert max(abs(x) for x in co) > 1.0 - 1e-5 and sorted(abs(x) for x in co)[1] <= 1.0 - W + 1e-5
+                seen.add("inner")
+            elif k == 2:                                                # on an edge: halfway between the two faces
+                assert abs(math.degrees(n.angle(fn)) - 45.0) < 0.05 and mask[li].value > 0.999
+                seen.add("edge")
+            else:                                                       # the cube's corner: all three faces
+                assert abs(math.degrees(n.angle(fn)) - 54.7356) < 0.05
+                seen.add("corner")
+    assert seen == {"inner", "edge", "corner"}
+    # Strength 0.5 halves the turn at the edge; Corner 0 mitres (no corner triangles); Width 0 changes nothing
+    G.set_modifier_input(md, "Strength", 0.5)
+    got = _eval_copy(o)
+    cn = _corner_normals(got)
+    turns = [math.degrees(Vector(cn[li]).angle(Vector(p.normal))) for p in got.polygons for li in p.loop_indices]
+    assert abs(max(turns) - 0.5 * 54.7356) < 2.0 and min(turns) < 1e-2, max(turns)
+    G.set_modifier_input(md, "Strength", 1.0)
+    G.set_modifier_input(md, "Corner", 0.0)
+    got = _eval_copy(o)
+    assert (len(got.vertices), len(got.polygons)) == (32, 30) and _open_edges(got)[0] == 0
+    G.set_modifier_input(md, "Corner", 1.0)
+    G.set_modifier_input(md, "Width", 0.0)
+    got = _eval_copy(o)
+    assert (len(got.vertices), len(got.polygons)) == (8, 6) and _shading_deviation(ref, got)[0] < 0.01
+    # a width larger than the faces is limited, not folded over
+    G.set_modifier_input(md, "Width", 5.0)
+    got = _eval_copy(o)
+    opened, area = _open_edges(got)
+    assert opened == 0 and abs(area - 24.0) < 1e-4
+
+    # a drum under Smooth by Angle: only the two rims are bevelled, and the bevel runs round them without facets
+    d = _drum("BevelDrum")
+    ref = _eval_copy(d)
+    md = M.add_shading_bevel_modifier(d, Width=0.1)
+    assert [m.name for m in d.modifiers] == ["Smooth by Angle", md.name]
+    got = _eval_copy(d)
+    opened, area = _open_edges(got)
+    assert opened == 0 and abs(area - _open_edges(ref)[1]) < 1e-4
+    cn = _corner_normals(got)
+    mask = got.attributes[G.BEVEL_ATTR].data
+    rim = {}
+    for p in got.polygons:
+        for li in p.loop_indices:
+            co = got.vertices[got.loops[li].vertex_index].co
+            if mask[li].value > 0.5:
+                assert abs(abs(co.z) - 0.7) < 1e-5, "only the rims are bevelled"
+                assert abs(abs(cn[li][2]) - math.sin(math.radians(45.0))) < 0.03, cn[li]
+                rim.setdefault(tuple(round(x, 4) for x in co), []).append(Vector(cn[li]))
+            elif abs(p.normal.z) < 0.5 and abs(co.z) < 0.7 - 0.1 + 1e-5:
+                radial = Vector((co.x, co.y, 0.0)).normalized()
+                assert Vector(cn[li]).angle(radial) < math.radians(0.6), "the wall keeps its smooth shading"
+    assert len(rim) >= 64 and max(a.angle(b) for ns in rim.values() for a in ns for b in ns) < math.radians(2.5), \
+        "faces that meet on the rim agree on the normal there"
+    # Flatten: the same drum as flat facets with soft bands between them
+    G.set_modifier_input(md, "Flatten", 1.0)
+    G.set_modifier_input(md, "Min Angle", math.radians(3.0))
+    got = _eval_copy(d)
+    cn = _corner_normals(got)
+    mask = got.attributes[G.BEVEL_ATTR].data
+    walls = [p for p in got.polygons if abs(p.normal.z) < 0.5]
+    assert max(Vector(cn[li]).angle(Vector(p.normal)) for p in walls for li in p.loop_indices if mask[li].value < 0.5) < 1e-3
+    assert any(mask[li].value > 0.5 and abs(got.vertices[got.loops[li].vertex_index].co.z) < 0.65
+               for p in walls for li in p.loop_indices), "the edges between the facets are bevelled now"
+
+    # an inner (concave) edge is bevelled too, unless Concave is off; six-sided caps work
+    br = _bracket("BevelBracket")
+    md = M.add_shading_bevel_modifier(br, Width=0.08)
+    def concave_bevelled():
+        me = _eval_copy(br)
+        assert _open_edges(me)[0] == 0
+        mk = me.attributes[G.BEVEL_ATTR].data
+        return any(mk[li].value > 0.5 and abs(v.co.x - 0.5) < 1e-5 and abs(v.co.z - 0.5) < 1e-5 and abs(v.co.y) < 0.55
+                   for p in me.polygons for li in p.loop_indices for v in [me.vertices[me.loops[li].vertex_index]])
+    assert concave_bevelled()
+    G.set_modifier_input(md, "Concave", False)
+    assert not concave_bevelled()
+
+    # with the other Grit modifiers: order, edge distances carried over exactly, shading kept through a subdivision
+    c = cube("BevelStack")
+    M.add_streak_modifier(c, subdivide=2)
+    M.add_edge_distance_modifier(c)
+    md = M.add_shading_bevel_modifier(c, Width=W)
+    assert [m.node_group.name for m in c.modifiers] == [G.NG_EDGE_DIST, G.NG_BEVEL, G.NG_STREAKS], [m.name for m in c.modifiers]
+    streaks = c.modifiers[2]
+    streaks.show_viewport = False
+    got = _eval_copy(c)
+    ed = got.attributes[G.EDGE_D_ATTR].data
+    for p in got.polygons:
+        for li in p.loop_indices:
+            co = got.vertices[got.loops[li].vertex_index].co
+            dist = 1.0 - sorted(abs(x) for x in co)[1]                  # distance to the nearest cube edge
+            assert abs(min(ed[li].color) - 1.0 - dist) < 1e-4, f"edge distance {min(ed[li].color) - 1.0} != {dist} at {tuple(co)}"
+    streaks.show_viewport = True
+    sub = _eval_copy(c)
+    assert len(sub.polygons) > 4 * len(got.polygons)
+    dev = _shading_deviation(got, sub)
+    assert dev[0] < 2.5, f"the subdivision after the bevel changed the shading by {dev}"
+
+    # the operator: automatic width, sliders drawn, and a second run keeps the settings
+    c2 = cube("BevelOp", size=4.0)
+    bpy.context.view_layer.objects.active = c2
+    for ob in bpy.context.selected_objects:
+        ob.select_set(False)
+    c2.select_set(True)
+    assert OPS().add_shading_bevel() == {"FINISHED"}
+    md = M.shading_bevel_modifier(c2)
+    assert abs(G.get_modifier_input(md, "Width") - 0.06) < 1e-6
+    G.set_modifier_input(md, "Width", 0.11)
+    c2.data.uv_layers.new(name="Second")
+    assert OPS().add_shading_bevel() == {"FINISHED"}
+    assert abs(G.get_modifier_input(md, "Width") - 0.11) < 1e-6 and G.get_modifier_input(md, "UV Map 2") == "Second"
+
+
+def _bake_state():
+    """Everything a bake changes while it runs and has to put back."""
+    sc = bpy.context.scene
+    bk = sc.render.bake
+    return (sc.render.engine, sc.cycles.samples, sc.cycles.device, bk.use_selected_to_active, bk.target, bk.margin,
+            sorted(o.name for o in bpy.data.objects), sorted(m.name for m in bpy.data.meshes),
+            sorted((o.name, o.hide_render, o.select_get()) for o in bpy.data.objects),
+            sorted((m.name, len(m.node_tree.nodes), len(m.node_tree.links)) for m in bpy.data.materials if m.node_tree),
+            sorted((o.name, md.name, md.show_viewport) for o in bpy.data.objects for md in o.modifiers))
+
+
+@check
+def shading_bevel_bakes_into_the_normal_map():
+    import numpy as np
+    from mathutils import Vector
+    M, G, BK = mod.materials, mod.geo_groups, mod.bake
+    if not G.HAS_SET_NORMAL:
+        return
+    R = 128
+
+    def blue(path):
+        img = bpy.data.images.load(path)
+        px = np.array(img.pixels[:]).reshape(img.size[1], img.size[0], -1)[..., 2]
+        bpy.data.images.remove(img)
+        return px
+
+    o = cube("NBevel")
+    mod.nodeutils.ensure_material(o)
+    md = M.add_shading_bevel_modifier(o, Width=0.25)
+    before = _bake_state()
+    res = BK.bake_pbr(o, os.path.join(OUT, "bevel_n"), resolution=R, samples=2, maps=("normal", "base_color"),
+                      game_asset=True)
+    assert res.get("baked_from") == "high"
+    ga = bpy.data.objects[res["game_asset"]]
+    assert len(ga.data.polygons) == 6 and not ga.modifiers, "the game-ready copy has no bevel faces"
+    assert md.show_viewport and not [x.name for x in list(bpy.data.objects) + list(bpy.data.meshes) if "__grit" in x.name]
+    b = blue(res["normal"])
+    uv = ga.data.uv_layers[0].data
+    for p in ga.data.polygons:
+        uvs = [Vector(uv[li].uv) for li in p.loop_indices]
+        c = sum(uvs, Vector((0.0, 0.0))) / len(uvs)
+        assert b[int(c.y * R), int(c.x * R)] > 0.985, "the middle of a face stays flat"
+        for i in range(4):
+            mid = (uvs[i] + uvs[(i + 1) % 4]) / 2
+            near = mid + (c - mid) * 0.07                    # just inside the edge; the bevel covers a quarter
+            assert b[int(near.y * R), int(near.x * R)] < 0.93, \
+                f"no bevel in the normal map at the edge: blue {b[int(near.y * R), int(near.x * R)]:.3f}"
+    # switched off: the map is flat and the copy carries the bevel faces instead
+    res = BK.bake_pbr(o, os.path.join(OUT, "bevel_off"), resolution=R, samples=2, maps=("normal",), game_asset=True,
+                      clean_mesh=False)
+    assert "baked_from" not in res and len(bpy.data.objects[res["game_asset"]].data.polygons) == 78
+    assert blue(res["normal"]).min() > 0.97
+    bpy.data.objects.remove(bpy.data.objects[res["game_asset"]])
+    assert _bake_state()[:6] == before[:6]
+    # a shared set: one object with the bevel, one without
+    o2 = cube("NPlain", loc=(3, 0, 0))
+    o2.data.materials.append(o.data.materials[0])
+    res = BK.bake_set([o, o2], os.path.join(OUT, "bevel_set"), "Pair", resolution=R, samples=2, maps=("normal",))
+    assert res.get("baked_from") == "high"
+    assert [len(bpy.data.objects[n].data.polygons) for n in res["game_assets"]] == [6, 6]
+    b = blue(res["normal"])
+    assert (b < 0.93).mean() > 0.02 and (b > 0.985).mean() > 0.2, "bevel on one object, flat on the other"
+    assert md.show_viewport and not [x.name for x in bpy.data.objects if "__grit" in x.name]
+
+
+def _px(path):
+    import numpy as np
+    img = bpy.data.images.load(path)
+    px = np.array(img.pixels[:]).reshape(img.size[1], img.size[0], -1)
+    bpy.data.images.remove(img)
+    return px
+
+
+@check
+def bake_onto_the_clean_mesh_matches_baking_the_object_itself():
+    """Gravity Streaks subdivides. Baked onto the clean mesh the copy keeps the 6 faces, and the maps are the same
+    as when the subdivided object is baked onto itself."""
+    import numpy as np
+    M, G, BK = mod.materials, mod.geo_groups, mod.bake
+    o = cube("Clean")
+    M.apply_hard_surface(o, "RUSTED_INDUSTRIAL")
+    md = M.add_streak_modifier(o, subdivide=2)
+    maps = ("base_color", "roughness", "normal", "ao")
+    kw = dict(resolution=128, samples=8, maps=maps, game_asset=True)
+    res = BK.bake_pbr(o, os.path.join(OUT, "clean_off"), clean_mesh=False, **kw)
+    assert "baked_from" not in res and len(bpy.data.objects[res["game_asset"]].data.polygons) == 6 * 16
+    ref = {k: _px(res[k]) for k in maps}
+    before = _bake_state()
+    res = BK.bake_pbr(o, os.path.join(OUT, "clean_on"), **kw)
+    ga = bpy.data.objects[res["game_asset"]]
+    assert res.get("baked_from") == "high" and len(ga.data.polygons) == 6, len(ga.data.polygons)
+    assert md.show_viewport and not [x.name for x in list(bpy.data.objects) + list(bpy.data.meshes) if "__grit" in x.name]
+    assert _bake_state()[:6] == before[:6]
+    for k in maps:
+        got = _px(res[k])
+        diff = float(np.abs(got[..., :3] - ref[k][..., :3]).mean())
+        assert diff < 0.03, f"{k}: baked onto the clean mesh differs from the object's own bake by {diff:.4f}"
+    ao = _px(res["ao"])[..., 0]
+    assert ao.mean() > 0.8, f"the copies occlude each other: AO {ao.mean():.3f}"
+
+
+@check
+def high_poly_bakes_onto_low_poly():
+    import numpy as np
+    from mathutils import Vector
+    BK = mod.bake
+    low = cube("Low")
+    assert not low.data.materials
+    high = cube("High")
+    bev = high.modifiers.new("Bevel", "BEVEL")
+    bev.width, bev.segments = 0.25, 4
+    for p in high.data.polygons:
+        p.use_smooth = True
+    mat = bpy.data.materials.new("Red")
+    mat.use_nodes = True
+    bsdf = next(n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
+    bsdf.inputs["Base Color"].default_value = (0.8, 0.05, 0.02, 1.0)
+    bsdf.inputs["Roughness"].default_value = 0.3
+    high.data.materials.append(mat)
+    R = 128
+    before = _bake_state()
+    try:
+        BK.bake_pbr(low, os.path.join(OUT, "h2l"), resolution=R, samples=2, maps=("base_color",))
+        raise AssertionError("a low-poly without a material baked without sources")
+    except RuntimeError:
+        pass
+    res = BK.bake_pbr(low, os.path.join(OUT, "h2l"), resolution=R, samples=4, maps=("base_color", "normal", "roughness"),
+                      game_asset=True, sources=[high], file_format="TARGA", engine="UNREAL")
+    assert res.get("baked_from") == "high" and all(res[k].endswith(".tga") and os.path.isfile(res[k])
+                                                   for k in ("base_color", "normal", "roughness"))
+    assert all(v.endswith(".tga") and os.path.isfile(v) for v in res["engine_files"].values()), res["engine_files"]
+    assert not low.data.materials and not [m.name for m in bpy.data.materials if "__grit" in m.name]
+    assert not high.hide_render and _bake_state()[:6] == before[:6]
+    ga = bpy.data.objects[res["game_asset"]]
+    assert len(ga.data.polygons) == 6 and ga.data.materials[0].get("grit_baked")
+    col, nrm, rough = (_px(res[k]) for k in ("base_color", "normal", "roughness"))
+    uv = ga.data.uv_layers[0].data
+    for p in ga.data.polygons:
+        uvs = [Vector(uv[li].uv) for li in p.loop_indices]
+        c = sum(uvs, Vector((0.0, 0.0))) / len(uvs)
+        y, x = int(c.y * R), int(c.x * R)
+        assert col[y, x, 0] > 0.8 and col[y, x, 1] < 0.3, f"the source's colour did not arrive: {col[y, x]}"
+        assert abs(rough[y, x, 0] - 0.3) < 0.05 and nrm[y, x, 2] > 0.98
+        mid = (uvs[0] + uvs[1]) / 2
+        near = mid + (c - mid) * 0.08
+        assert nrm[int(near.y * R), int(near.x * R), 2] < 0.95, "the high-poly bevel is not in the normal map"
+    # the operator: high-poly selected, low-poly active
+    s = settings()
+    s.bake_scope, s.bake_output, s.bake_file_format, s.bake_engine = "HIGH_LOW", os.path.join(OUT, "h2l_op"), "TIFF", "NONE"
+    s.bake_resolution, s.bake_samples, s.bake_game_asset, s.bake_make_material = "256", 2, False, False
+    for m in BK.MAPS + BK.OPTIONAL_MAPS:
+        setattr(s, "bake_" + m, m in ("base_color", "height"))
+    for ob in bpy.context.selected_objects:
+        ob.select_set(False)
+    high.select_set(True)
+    low.select_set(True)
+    bpy.context.view_layer.objects.active = low
+    assert OPS().bake_pbr() == {"FINISHED"}
+    assert _px(os.path.join(OUT, "h2l_op", "Low_base_color.tif"))[128, 128, 0] > 0.8
+    assert os.path.isfile(os.path.join(OUT, "h2l_op", "Low_height.tif"))
+    low.select_set(False)
+    bpy.context.view_layer.objects.active = high
+    try:
+        OPS().bake_pbr()
+        raise AssertionError("baked without a low-poly target")
+    except RuntimeError as e:
+        assert "low-poly" in str(e)
+    s.bake_scope, s.bake_file_format = "ACTIVE", "PNG"
+
+
+@check
+def faces_fit_onto_a_trim_strip():
+    import bmesh
+    import numpy as np
+    U, T = mod.uvtools, mod.trim
+
+    def strip(name, loc=(0, 0, 0)):
+        """Four 2 x 2 quads in a row (8 x 2), unwrapped upright: turned a quarter, small, off in a corner."""
+        me = bpy.data.meshes.new(name)
+        bm = bmesh.new()
+        vs = [[bm.verts.new((x * 2.0, y * 2.0, 0.0)) for x in range(5)] for y in range(2)]
+        uvl = bm.loops.layers.uv.new("UVMap")
+        for x in range(4):
+            f = bm.faces.new((vs[0][x], vs[0][x + 1], vs[1][x + 1], vs[1][x]))
+            for l in f.loops:
+                l[uvl].uv = (0.3 - l.vert.co.y * 0.05, 0.1 + l.vert.co.x * 0.05)
+        bm.to_mesh(me)
+        bm.free()
+        o = bpy.data.objects.new(name, me)
+        o.location = loc
+        bpy.context.scene.collection.objects.link(o)
+        return o
+
+    def uvs(o):
+        a = np.empty(len(o.data.loops) * 2, np.float32)
+        o.data.uv_layers["UVMap"].data.foreach_get("uv", a)
+        return a.reshape(-1, 2)
+
+    def signed_area(uv):
+        q = uv.reshape(-1, 4, 2)
+        return float(sum(0.5 * np.sum(f[:, 0] * np.roll(f[:, 1], -1) - np.roll(f[:, 0], -1) * f[:, 1]) for f in q))
+
+    o = strip("TrimStrip")
+    was = signed_area(uvs(o))
+    assert U.fit_to_strip(o, 0.25, 0.5, aspect=2.0) == 1
+    uv = uvs(o)
+    assert abs(uv[:, 1].min() - 0.25) < 1e-6 and abs(uv[:, 1].max() - 0.5) < 1e-6, "the island spans the strip"
+    # 2 units of height take 0.25 of V, so 8 units of length take 1.0 of a square sheet and 0.5 of a 2:1 sheet
+    assert abs(uv[:, 0].min()) < 1e-6 and abs(uv[:, 0].max() - 0.5) < 1e-6, uv[:, 0].max()
+    assert signed_area(uv) * was > 0, "the faces must not be mirrored"
+    first = uv.copy()
+    U.fit_to_strip(o, 0.25, 0.5, aspect=2.0, flip=True)
+    assert np.allclose(uvs(o)[:, 1], 0.75 - first[:, 1], atol=1e-6) and signed_area(uvs(o)) * was > 0
+    U.fit_to_strip(o, 0.0, 1.0, aspect=1.0, turn=True)                 # the short side along U
+    uv = uvs(o)
+    assert abs(uv[:, 1].max() - 1.0) < 1e-6 and abs(uv[:, 0].max() - 0.25) < 1e-6
+    # the operator in Edit Mode: only the selected faces move; the rows of a Grit sheet come from the setting
+    s = settings()
+    s.trim_fit_row, s.trim_fit_aspect = "CARD", 2.0
+    bpy.context.view_layer.objects.active = o
+    for ob in bpy.context.selected_objects:
+        ob.select_set(False)
+    o.select_set(True)
+    before = uvs(o).copy()
+    bpy.ops.object.mode_set(mode="EDIT")
+    try:
+        bm = bmesh.from_edit_mesh(o.data)
+        for i, f in enumerate(bm.faces):
+            f.select = i < 2
+        bmesh.update_edit_mesh(o.data)
+        assert OPS().trim_fit() == {"FINISHED"}
+        assert OPS().trim_fit(unwrap=True) == {"FINISHED"}
+    finally:
+        bpy.ops.object.mode_set(mode="OBJECT")
+    uv = uvs(o)
+    assert np.allclose(uv[8:], before[8:], atol=1e-6), "faces that were not selected moved"
+    assert abs(uv[:8, 1].min() - T.CARD_ROW[0]) < 1e-5 and abs(uv[:8, 1].max() - T.CARD_ROW[1]) < 1e-5
+    span = T.CARD_ROW[1] - T.CARD_ROW[0]
+    assert abs((uv[:8, 0].max() - uv[:8, 0].min()) - span * 2.0 / 2.0) < 2e-3, "4 x 2 units on a 2:1 sheet"
+    s.trim_fit_row, s.trim_fit_v_min, s.trim_fit_v_max = "CUSTOM", 0.5, 0.5
+    try:
+        OPS().trim_fit()
+        raise AssertionError("a strip without height was accepted")
+    except RuntimeError:
+        pass
+    s.trim_fit_row = "WRAP"
+    mod.ui.draw_trims(_Layout(), bpy.context) if "_Layout" in globals() else None
+
+
+@check
+def repetition_breaker_changes_the_pattern_not_the_look():
+    import numpy as np
+    M = mod.materials
+    path = mod.library.default_map("grunge", "imperfection")
+    pics = {}
+    for amount in (0.0, 1.0):
+        o = cube(f"Rep{amount}", size=8.0)
+        M.ensure_material(o) if hasattr(M, "ensure_material") else mod.nodeutils.ensure_material(o)
+        M.add_imperfection_layer(o, path, scale=1.0, break_tiling=amount)
+        nt = o.data.materials[0].node_tree
+        imgs = [n for n in nt.nodes if n.bl_idname == "ShaderNodeTexImage"]
+        assert len(imgs) == (2 if amount else 1) and len({n.image for n in imgs}) == 1
+        res = mod.bake.bake_pbr(o, os.path.join(OUT, f"rep{int(amount)}"), resolution=128, samples=2, maps=("roughness",))
+        pics[amount] = _px(res["roughness"])[..., 0]
+        bpy.data.objects.remove(o)
+    a, b = pics[0.0], pics[1.0]
+    assert float(np.abs(a - b).mean()) > 0.01, "the second copy of the map is not mixed in"
+    assert abs(float(a.mean()) - float(b.mean())) < 0.05 and abs(float(a.std()) - float(b.std())) < 0.05, \
+        f"the layer's overall look changed: mean {a.mean():.3f} / {b.mean():.3f}, spread {a.std():.3f} / {b.std():.3f}"
+    # the operators switch it on by default
+    o = cube("RepOp")
+    bpy.context.view_layer.objects.active = o
+    assert OPS().apply_hard_surface(preset="RUSTED_INDUSTRIAL") == {"FINISHED"}
+    assert any(n.label == "Grit Repetition Mix" for n in o.data.materials[0].node_tree.nodes)
+
+
+@check
+def bake_runs_in_steps_and_can_be_cancelled():
+    """The bake as the operator drives it: step by step, stopped in the middle, and with Blender's bake job
+    stood in for (there is no window in a test run)."""
+    import types
+    M, G, BK, O = mod.materials, mod.geo_groups, mod.bake, mod.operators
+    assert BK.bake_device("CPU") == "CPU" and BK.bake_device("GPU") == "GPU"
+    assert BK.bake_device("AUTO") == ("GPU" if BK.gpu_available() else "CPU")
+    o = cube("Steps")
+    M.apply_hard_surface(o, "SCIFI_HULL")
+    if G.HAS_SET_NORMAL:
+        M.add_shading_bevel_modifier(o, Width=0.2)
+    before = _bake_state()
+    kw = dict(resolution=64, samples=1, maps=("base_color", "normal", "ao"), game_asset=True)
+    # stopped while the second map is being baked: everything is as it was
+    gen = BK.bake_pbr_steps(o, os.path.join(OUT, "steps"), **kw)
+    seen = []
+    for step in gen:
+        seen.append(step.text)
+        if isinstance(step, BK.Bake):
+            if "normal" in step.text:
+                break
+            step.run()
+    gen.close()
+    assert any("base color" in t for t in seen) and _bake_state() == before, "a cancelled bake leaves traces"
+    # a bake that fails: the error arrives, and the scene is restored
+    gen = BK.bake_pbr_steps(o, os.path.join(OUT, "steps"), **kw)
+
+    def failing(step):
+        if isinstance(step, BK.Bake) and "normal" in step.text:
+            step.run = lambda *a: (_ for _ in ()).throw(RuntimeError("no memory"))
+    try:
+        BK.run_steps(gen, progress=failing)
+        raise AssertionError("the bake error was swallowed")
+    except RuntimeError as e:
+        assert "no memory" in str(e)
+    assert _bake_state() == before
+    # progress: fractions rise from 0 towards 1, one Step per map
+    marks = []
+    res = BK.run_steps(BK.bake_pbr_steps(o, os.path.join(OUT, "steps"), **kw),
+                       progress=lambda st: marks.append((type(st).__name__, st.text, st.fraction)))
+    fr = [f for k, _t, f in marks if k == "Step"]
+    assert len(fr) == 3 and fr == sorted(fr) and fr[0] == 0.0 and fr[-1] < 1.0, marks
+    copy = bpy.data.objects[res["game_asset"]]
+    copy_mesh = copy.data
+    bpy.data.objects.remove(copy)
+    bpy.data.meshes.remove(copy_mesh)
+    for m in [m for m in bpy.data.materials if m.get("grit_baked")]:
+        bpy.data.materials.remove(m)
+
+    # the operator's modal loop, with the bake job faked: 'INVOKE_DEFAULT' bakes at once but reports a running
+    # job, which "ends" two timer ticks later
+    Op = O.GRIT_OT_bake_pbr
+    s = settings()
+    s.bake_output = os.path.join(OUT, "modal")
+    s.bake_resolution, s.bake_samples = "256", 1
+    for m in BK.MAPS + BK.OPTIONAL_MAPS:
+        setattr(s, "bake_" + m, m in ("base_color", "normal", "ao"))
+    s.bake_scope, s.bake_game_asset, s.bake_device = "ACTIVE", False, "CPU"
+    s.bake_engine, s.bake_directx_normal, s.bake_uv_map, s.bake_uv_mode = "NONE", False, "", "EXISTING"
+    s.bake_make_material, s.bake_vertex_masks, s.bake_clean_mesh, s.bake_background = False, False, True, True
+    s.bake_file_format = "PNG"
+    bpy.context.view_layer.objects.active = o
+    job = {"ticks": 0, "launched": 0, "cancel_at": None}
+    real_run, real_job = BK.Bake.run, O._job_running
+
+    def fake_run(self, mode="EXEC_DEFAULT"):
+        real_run(self, "EXEC_DEFAULT")
+        if mode != "INVOKE_DEFAULT":
+            return {"FINISHED"}
+        job["launched"] += 1
+        job["ticks"] = 2
+        return {"RUNNING_MODAL"}
+
+    def fake_job():
+        return job["ticks"] > 0
+
+    class Shim:
+        modal, _end, _plan, cancel = Op.modal, Op._end, Op._plan, Op.cancel
+        _timer = None
+
+        def __init__(self):
+            self.said = []
+
+        def report(self, kind, text):
+            self.said.append((next(iter(kind)), text))
+
+    def drive(cancel_at=None):
+        op = Shim()
+        plan = op._plan(bpy.context)
+        assert plan is not None, op.said
+        op._gen, op._finish = plan
+        op._waiting, op._idle = False, 0
+        O._BAKE.update(running=True, done=False, cancelled=False)
+        job.update(ticks=0, launched=0)
+        timer = types.SimpleNamespace(type="TIMER")
+        assert op.modal(bpy.context, types.SimpleNamespace(type="MOUSEMOVE")) == {"PASS_THROUGH"}
+        statuses = []
+        for _tick in range(400):
+            if job["ticks"] > 0:
+                job["ticks"] -= 1
+                if job["ticks"] == 0:
+                    if cancel_at is not None and job["launched"] >= cancel_at:
+                        O._on_bake_cancel()             # Esc in Blender's job
+                    else:
+                        O._on_bake_done()
+            out = op.modal(bpy.context, timer)
+            statuses.append(bpy.context.window_manager.grit_bake_status)
+            if out != {"PASS_THROUGH"}:
+                return op, out, statuses, job["launched"]
+        raise AssertionError("the modal loop never ended")
+
+    BK.Bake.run, O._job_running = fake_run, fake_job
+    try:
+        op, out, statuses, launched = drive()
+        assert out == {"FINISHED"} and launched == 4, (out, launched, op.said)    # layout + three maps
+        assert any("normal (2 of 3)" in t for t in statuses) and statuses[-1] == ""
+        assert any(k == "INFO" and "baked 3 maps" in t for k, t in op.said), op.said
+        now = _bake_state()
+        assert not O._BAKE["running"] and now == before, [(a, b_) for a, b_ in zip(before, now) if a != b_]
+        assert os.path.isfile(os.path.join(OUT, "modal", "Steps_normal.png"))
+        os.remove(os.path.join(OUT, "modal", "Steps_ao.png"))
+        op, out, statuses, launched = drive(cancel_at=3)                          # Esc during the normal map
+        assert out == {"CANCELLED"} and launched == 3 and statuses[-1] == ""
+        assert any("cancelled" in t for _k, t in op.said) and not O._BAKE["running"]
+        assert _bake_state() == before and not os.path.isfile(os.path.join(OUT, "modal", "Steps_ao.png"))
+        # the Stop button: the map in work is finished, then the bake ends
+        O._BAKE.update(running=True, done=False, cancelled=False)
+        assert OPS().bake_cancel() == {"FINISHED"} and O._BAKE["cancelled"]
+        assert OPS().bake_cancel() == {"FINISHED"} and not O._BAKE["running"]     # pressed again: clears a stale state
+    finally:
+        BK.Bake.run, O._job_running = real_run, real_job
+        O._BAKE.update(running=False, done=False, cancelled=False)
+        O._watch_bake(False)
+    # without a window the operator itself bakes in one go
+    assert OPS().bake_pbr("INVOKE_DEFAULT") == {"FINISHED"}
+    assert os.path.isfile(os.path.join(OUT, "modal", "Steps_ao.png")) and _bake_state() == before
+
+
 class _Op:
     """Stands in for the operator properties layout.operator() returns; rejects unknown property names."""
     def __init__(self, rna):
@@ -1094,7 +1902,10 @@ class _Layout:
         def call(*a, **k):
             if name in ("prop", "prop_search", "template_icon_view", "template_ID", "prop_enum"):
                 data, prop = a[0], a[1]
-                assert prop in data.bl_rna.properties, f"{type(data).__name__} has no property '{prop}'"
+                if prop.startswith('["'):                       # custom property (a modifier input on 4.x)
+                    assert prop[2:-2] in data.keys(), f"{type(data).__name__} has no custom property {prop}"
+                else:
+                    assert prop in data.bl_rna.properties, f"{type(data).__name__} has no property '{prop}'"
             if name == "operator":
                 m, f = a[0].split(".")
                 return _Op(getattr(getattr(bpy.ops, m), f).get_rna_type())
@@ -1111,6 +1922,7 @@ def panels_draw():
     mod.materials.apply_hard_surface(o, "SCIFI_HULL")
     emp = mod.decals.place_at(o, "CENTER", cell=0)
     mod.decals.place_at(o, "CENTER", cell=1)
+    mod.materials.add_shading_bevel_modifier(o)             # its sliders are drawn in the Geometry section (4.5+)
     for active in (o, emp):
         bpy.context.view_layer.objects.active = active
         for label, fn, _opt in mod.ui.SECTIONS:

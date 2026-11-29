@@ -5,7 +5,7 @@ interface creation, enum fallbacks)."""
 
 import bpy
 
-GROUP_VERSION = 10  # bump to force rebuilding node groups created by older add-on versions
+GROUP_VERSION = 12  # bump to force rebuilding node groups created by older add-on versions
 
 
 def _usable(s):
@@ -58,14 +58,16 @@ def eevee_engine_id():
 
 
 def get_group(name, tree_type):
-    """Return (group, needs_build). Existing groups from this add-on version are reused;
-    older versions are rebuilt in place so materials keep their links to the group."""
+    """Return (group, needs_build). Existing groups from this add-on version are reused; older versions are
+    rebuilt in place. Only the nodes inside are thrown away: the Builder re-declares the interface and keeps every
+    socket that is still there (same name, direction and type), so the group nodes in existing materials keep
+    their links and values, and Geometry Nodes modifiers keep their settings. (Clearing the interface, as before
+    0.7.1, gave every socket a new identifier, which disconnected all of that.)"""
     ng = bpy.data.node_groups.get(name)
     if ng is not None and ng.bl_idname == tree_type:
         if ng.get("grit_version", 0) >= GROUP_VERSION and len(ng.nodes):
             return ng, False
         ng.nodes.clear()
-        ng.interface.clear()
     else:
         ng = bpy.data.node_groups.new(name, tree_type)
     ng["grit_version"] = GROUP_VERSION
@@ -83,10 +85,46 @@ class Builder:
         self.links = tree.links
         self._col = 0
         self._row = 0
+        # interface sockets from an older build of this group, to be reused by add_input / add_output
+        self._old = {}
+        self._count = {"INPUT": 0, "OUTPUT": 0}
+        self._added = []          # (identifier, default) of inputs that are new in a rebuilt group
+        for item in tree.interface.items_tree:
+            if getattr(item, "item_type", "") == "SOCKET":
+                self._old.setdefault((item.in_out, item.name), []).append(item)
+        self._rebuild = bool(self._old)
 
     # ---- interface -------------------------------------------------------------
+    def _socket(self, name, in_out, stype):
+        """The existing interface socket of that name, direction and type (its identifier is what outside links
+        and modifier values hang on), or a new one. Either way it is moved to the next position, so a rebuilt
+        group lists its sockets in the declared order."""
+        iface = self.tree.interface
+        item = None
+        olds = self._old.get((in_out, name))
+        while olds and item is None:
+            cand = olds.pop(0)
+            if cand.socket_type == stype:
+                item = cand
+            else:
+                iface.remove(cand)                       # same name, other type: cannot be kept
+        self._fresh = item is None
+        if item is None:
+            item = iface.new_socket(name, in_out=in_out, socket_type=stype)
+        # Blender lists all outputs first, then the inputs, and move() inserts before the given index
+        k = self._count[in_out]
+        if in_out == "INPUT":
+            k += sum(1 for i in iface.items_tree if getattr(i, "item_type", "") == "SOCKET" and i.in_out == "OUTPUT")
+        try:
+            if item.position != k:
+                iface.move(item, k)
+        except (RuntimeError, TypeError, AttributeError):
+            pass
+        self._count[in_out] += 1
+        return item
+
     def add_input(self, name, stype, default=None, mn=None, mx=None, subtype=None, description=""):
-        s = self.tree.interface.new_socket(name, in_out="INPUT", socket_type=stype)
+        s = self._socket(name, "INPUT", stype)
         if subtype:
             try:
                 s.subtype = subtype
@@ -100,12 +138,56 @@ class Builder:
             s.default_value = default
         if description:
             s.description = description
+        if self._rebuild and self._fresh and default is not None:
+            self._added.append((s.identifier, default))
         return s
 
+    def _push_new_defaults(self):
+        """A socket added to a group that is already in use shows up on the existing group nodes and modifiers
+        with a zero value, not with its default. Give them the default."""
+        tree = self.tree
+        try:
+            tree.interface_update(bpy.context)
+        except Exception:
+            pass
+        owners = [m.node_tree for m in bpy.data.materials if m.node_tree] + list(bpy.data.node_groups)
+        for nt in owners:
+            for n in nt.nodes:
+                if getattr(n, "node_tree", None) == tree:
+                    for ident, default in self._added:
+                        sk = next((i for i in n.inputs if i.identifier == ident), None)
+                        if sk is not None and not sk.is_linked and hasattr(sk, "default_value"):
+                            try:
+                                sk.default_value = default
+                            except (TypeError, ValueError):
+                                pass
+        if tree.bl_idname == "GeometryNodeTree":
+            for ob in bpy.data.objects:
+                for md in ob.modifiers:
+                    if md.type == "NODES" and md.node_group == tree:
+                        for ident, default in self._added:
+                            try:
+                                props = getattr(md, "properties", None)
+                                if props is not None and hasattr(props, "inputs"):      # Blender 5.x
+                                    getattr(props.inputs, ident).value = default
+                                else:
+                                    md[ident] = default
+                            except (AttributeError, TypeError, KeyError, ValueError):
+                                pass
+                        ob.update_tag()
+
     def add_output(self, name, stype):
-        return self.tree.interface.new_socket(name, in_out="OUTPUT", socket_type=stype)
+        return self._socket(name, "OUTPUT", stype)
 
     def io(self):
+        # every builder declares its sockets before this point: what is left over is no longer part of the group
+        for olds in self._old.values():
+            for item in olds:
+                self.tree.interface.remove(item)
+        self._old.clear()
+        if self._added:
+            self._push_new_defaults()
+            self._added = []
         gi = self.node("NodeGroupInput", loc=(-1400, 0))
         go = self.node("NodeGroupOutput", loc=(1400, 0))
         return gi, go

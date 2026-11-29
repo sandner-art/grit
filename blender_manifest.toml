@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "grit"
-version = "0.7.0"
+version = "0.9.0"
 name = "Grit"
 tagline = "Procedural wear, rust, grime, decals, trims and PBR bake"
 maintainer = "Dan Sandner <https://github.com/sandner-art>"
@@ -10,11 +10,12 @@ website = "https://github.com/sandner-art/grit"
 
 tags = ["Material", "Node", "Geometry Nodes", "Bake"]
 
-# tested on Blender 4.2.0, 4.5.17 and 5.2.5 (Linux, tests/smoke_test.py)
-blender_version_min = "4.2.0"
+# tested on Blender 4.5.17 and 5.2.5 (Linux, tests/smoke_test.py). 4.5 is the first version with the Set Mesh
+# Normal node, which Shading Bevel and Keep Shading need.
+blender_version_min = "4.5.0"
 
-# Code is GPL; the bundled texture maps (textures/) are CC BY-SA 4.0.
-license = ["SPDX:GPL-3.0-or-later", "SPDX:CC-BY-SA-4.0"]
+# Code is GPL; the bundled texture maps (textures/) are CC0 1.0 (public domain).
+license = ["SPDX:GPL-3.0-or-later", "SPDX:CC0-1.0"]
 copyright = ["2026 Dan Sandner"]
 
 # no network access; files only where the user points the bake, trim export or decal import

@@ -174,17 +174,54 @@ def draw_about(layout, context):
     col.operator("wm.url_open", text="Website and bug reports", icon="URL").url = HOME
 
 
+def draw_order_warning(layout, context):
+    """Shown when a Grit edge modifier sits before another modifier (usually 'Smooth by Angle')."""
+    from . import materials
+    o = context.active_object
+    if o is not None and o.type == "MESH" and not materials.modifier_order_ok(o):
+        box = layout.box()
+        box.alert = True
+        box.label(text="Grit's edge modifiers are not last", icon="ERROR")
+        box.operator("grit.order_modifiers", icon="SORTSIZE")
+
+
 def draw_geometry(layout, context):
+    draw_order_warning(layout, context)
     s = context.scene.grit
     col = layout.column(align=True)
     col.operator("grit.add_edge_distance", icon="MOD_EDGESPLIT")
     col.operator("grit.add_streaks", icon="FORCE_FORCE")
+    col.operator("grit.add_shading_bevel", icon="MOD_BEVEL")
     col.operator("grit.add_erode", icon="MOD_DECIM")
     col.operator("grit.add_panel_cells", icon="MESH_GRID")
     col.separator()
     col.prop(s, "greeble_collection", text="Kitbash")
     col.operator("grit.add_greebles", icon="GEOMETRY_NODES")
     col.operator("grit.add_edge_attribute", icon="DOT")
+    draw_shading_bevel(layout, context)
+
+
+def draw_shading_bevel(layout, context):
+    """Live sliders of the active object's Shading Bevel modifier."""
+    from . import materials, geo_groups
+    o = context.active_object
+    md = materials.shading_bevel_modifier(o) if o is not None and o.type == "MESH" else None
+    if md is None:
+        return
+    box = layout.box()
+    row = box.row(align=True)
+    row.label(text="Shading Bevel", icon="MOD_BEVEL")
+    row.prop(md, "show_viewport", text="")
+    row.prop(md, "show_render", text="")
+    col = box.column(align=True)
+    for name in ("Width", "Strength", "Corner", "Min Angle", "Flatten", "Max Width", "Concave"):
+        found = geo_groups.modifier_input(md, name)
+        if found is not None:
+            try:
+                col.prop(found[0], found[1], text=name, slider=name not in ("Width", "Concave"))
+            except (TypeError, AttributeError, KeyError):
+                pass
+    box.label(text="Bake onto Clean Mesh puts it into the normal map", icon="INFO")
 
 
 def draw_trims(layout, context):
@@ -202,10 +239,29 @@ def draw_trims(layout, context):
     col.prop(s, "trim_resolution", text="")
     col.operator("grit.export_trim", icon="EXPORT")
     col.label(text="Pipe Run: select surface, then guide curve (active)", icon="INFO")
+    box = layout.box()
+    box.label(text="Map Faces onto a Trim Sheet", icon="UV")
+    col = box.column(align=True)
+    col.prop(s, "trim_fit_row", text="")
+    if s.trim_fit_row == "CUSTOM":
+        row = col.row(align=True)
+        row.prop(s, "trim_fit_v_min")
+        row.prop(s, "trim_fit_v_max")
+    col.prop(s, "trim_fit_aspect")
+    row = col.row(align=True)
+    row.operator("grit.trim_fit", icon="UV_FACESEL")
+    row.operator("grit.trim_fit", text="Unwrap + Fit").unwrap = True
 
 
 def draw_bake(layout, context):
     s = context.scene.grit
+    wm = context.window_manager
+    if wm.grit_bake_status:                     # a bake runs in the background
+        box = layout.box()
+        row = box.row(align=True)
+        row.progress(factor=wm.grit_bake_progress, text=wm.grit_bake_status)
+        row.operator("grit.bake_cancel", text="", icon="CANCEL")
+        box.label(text="Esc cancels. Do not edit the baked objects", icon="INFO")
     col = layout.column()
     col.prop(s, "bake_output", text="")
     row = col.row(align=True)
@@ -236,11 +292,18 @@ def draw_bake(layout, context):
     col.prop(s, "bake_pack_orm")
     col.prop(s, "bake_directx_normal")
     col.prop(s, "bake_normal_16bit")
+    col.prop(s, "bake_file_format")
+    col.prop(s, "bake_clean_mesh")
+    col.prop(s, "bake_device")
+    col.prop(s, "bake_background")
     col.prop(s, "bake_engine")
     col.prop(s, "bake_scope")
     shared = s.bake_scope == "SELECTED"
     if shared:
         col.prop(s, "bake_set_name")
+    if s.bake_scope == "HIGH_LOW":
+        col.prop(s, "bake_ray_distance")
+        col.label(text="Active = low-poly, other selected = source", icon="INFO")
     sub = col.column()
     sub.active = not (s.bake_game_asset or shared)
     sub.prop(s, "bake_make_material")
@@ -250,8 +313,11 @@ def draw_bake(layout, context):
     sub = col.column()
     sub.active = s.bake_game_asset or shared
     sub.prop(s, "bake_vertex_masks")
-    col.operator("grit.bake_pbr", icon="RENDER_STILL",
-                 text="Bake Shared Texture Set" if shared else "Bake PBR Maps")
+    row = col.row()
+    row.enabled = not wm.grit_bake_status
+    row.operator("grit.bake_pbr", icon="RENDER_STILL",
+                 text="Bake Shared Texture Set" if shared else
+                 "Bake Selected onto Active" if s.bake_scope == "HIGH_LOW" else "Bake PBR Maps")
 
 
 def draw_image(layout, context):

@@ -11,6 +11,7 @@ NG_STREAKS = "Grit Gravity Streaks"
 NG_ERODE = "Grit Erode Edges"
 NG_PIPE_RUN = "Grit Pipe Run"
 NG_PANEL_CELLS = "Grit Panel Cells"
+NG_BEVEL = "Grit Shading Bevel"   # v0.8: bevel from normals alone
 
 EDGE_ATTR = "grit_edge"
 CAVITY_ATTR = "grit_cavity"
@@ -28,6 +29,7 @@ PIPE_ID_ATTR = "grit_pipe_id"      # FACE INT, pipe index in a Pipe Run (clamps 
 PANEL_ID_ATTR = "pdl_panel_id"   # FACE INT
 PANEL_UV_ATTR = "pdl_panel_uv"   # CORNER FLOAT2, 0..1 inside each panel
 SEAM_D_ATTR = "grit_seam_d"        # CORNER FLOAT_COLOR, 1 + distance to panel seams
+BEVEL_ATTR = "grit_bevel"          # CORNER FLOAT, 1 on a bevelled edge, 0 where the bevel ends
 TRIM_UV = "UVMap"                # trim-sheet UV written by Pipe Run (corner FLOAT2 = UV map)
 UNIQUE_UV = "UVUnique"           # non-overlapping 0..1 layout written by Pipe Run (for unique bakes)
 
@@ -35,6 +37,54 @@ UNIQUE_UV = "UVUnique"           # non-overlapping 0..1 layout written by Pipe R
 def _modifier(ng):
     if hasattr(ng, "is_modifier"):
         ng.is_modifier = True
+
+
+HAS_SET_NORMAL = hasattr(bpy.types, "GeometryNodeSetMeshNormal")      # Blender 4.5+
+
+
+def subdivide_keep_shading(b, mesh, level, keep):
+    """Subdivide Mesh (simple) that leaves the shading as it was. Returns the mesh socket.
+
+    Simple subdivision adds points inside every face. Their normals are the flat face normal, so on a smooth-shaded
+    mesh each face turns flat in the middle and only the outermost row of new faces still blends towards the
+    neighbour: a narrow shading bevel along every smooth edge. To avoid that, the corner normals are captured before
+    the subdivision (which interpolates them across each face, exactly as smooth shading does) and written back as
+    custom normals. They include the mesh's sharp edges, so the modifier has to sit AFTER 'Smooth by Angle'
+    (materials.order_modifiers does that). keep = a boolean socket: off gives the plain subdivision.
+    Blender 4.2 has no Set Mesh Normal node: there the plain subdivision is all there is."""
+    if not HAS_SET_NORMAL:
+        sub = b.node("GeometryNodeSubdivideMesh", inputs={"Mesh": mesh, "Level": level})
+        return sock(sub.outputs, "Mesh")
+    cap = b.node("GeometryNodeCaptureAttribute", domain="CORNER")
+    cap.capture_items.new("VECTOR", "Shading Normal")
+    nrm = b.node("GeometryNodeInputNormal")
+    if hasattr(nrm, "legacy_corner_normals"):
+        nrm.legacy_corner_normals = False
+    b.link(mesh, sock(cap.inputs, "Geometry"))
+    b.link(sock(nrm.outputs, "Normal"), sock(cap.inputs, "Shading Normal"))
+    sub = b.node("GeometryNodeSubdivideMesh", inputs={"Mesh": sock(cap.outputs, "Geometry"), "Level": level})
+    setn = b.node("GeometryNodeSetMeshNormal", mode="FREE", domain="CORNER")
+    b.link(sock(sub.outputs, "Mesh"), sock(setn.inputs, "Mesh"))
+    b.link(b.vmath("NORMALIZE", sock(cap.outputs, "Shading Normal")), sock(setn.inputs, "Custom Normal"))
+    sw = b.node("GeometryNodeSwitch", input_type="GEOMETRY")
+    b.link(b.mul(b.math("GREATER_THAN", level, 0.5), b.math("GREATER_THAN", keep, 0.5)), sock(sw.inputs, "Switch"))
+    b.link(sock(sub.outputs, "Mesh"), sock(sw.inputs, "False", prefer="GEOMETRY"))
+    b.link(setn.outputs[0], sock(sw.inputs, "True", prefer="GEOMETRY"))
+    return sw.outputs[0]
+
+
+def reorder_users(ng):
+    """After a subdividing group was (re)built: every object that uses it gets its Grit modifiers behind 'Smooth by
+    Angle'. Without that, Keep Shading would read the normals before the sharp edges exist and smooth them away."""
+    from . import materials
+    for ob in bpy.data.objects:
+        if any(md.type == "NODES" and md.node_group == ng for md in ob.modifiers):
+            materials.order_modifiers(ob)
+
+
+KEEP_SHADING_TIP = ("Subdividing adds points inside the faces, which flattens smooth shading into facets with a "
+                    "narrow shading bevel along their edges. On: the object is shaded as before the subdivision "
+                    "(Blender 4.5+; the modifier must come after Smooth by Angle). Off: keep the facet look")
 
 
 def edge_attribute():
@@ -52,11 +102,11 @@ def edge_attribute():
                 "Edges sharper than this count as edges (bevel segments usually exceed ~20 degrees)")
     b.add_input("Edge Width", "NodeSocketFloat", 0.08, 0.0, 100.0, "DISTANCE")
     b.add_input("Cavity Width", "NodeSocketFloat", 0.15, 0.0, 100.0, "DISTANCE")
+    b.add_input("Keep Shading", "NodeSocketBool", True, description=KEEP_SHADING_TIP)   # last: older inputs keep their ids
     b.add_output("Geometry", "NodeSocketGeometry")
     gi, go = b.io()
     I = lambda n: sock(gi.outputs, n)
-    sub = b.node("GeometryNodeSubdivideMesh", inputs={"Mesh": I("Geometry"), "Level": I("Subdivide")})
-    mesh = sock(sub.outputs, "Mesh")
+    mesh = subdivide_keep_shading(b, I("Geometry"), I("Subdivide"), I("Keep Shading"))
     ea = b.node("GeometryNodeInputMeshEdgeAngle")
     signed = sock(ea.outputs, "Signed Angle")
     geo = mesh
@@ -78,6 +128,7 @@ def edge_attribute():
         b.link(mask, sock(st.inputs, "Value", prefer="VALUE"))
         geo = st.outputs[0]
     b.link(geo, sock(go.inputs, "Geometry"))
+    reorder_users(ng)
     return ng
 
 
@@ -167,13 +218,34 @@ def greebles():
 
 
 def build_all():
-    return [edge_attribute(), greebles(), edge_distance(), gravity_streaks(), erode_edges(), pipe_run(), panel_cells()]
+    groups = [edge_attribute(), greebles(), edge_distance(), gravity_streaks(), erode_edges(), pipe_run(), panel_cells(),
+              shading_bevel()]
+    return [g for g in groups if g is not None]            # Shading Bevel needs Blender 4.5+
 
 
 def add_modifier(obj, group, name=None):
     mod = obj.modifiers.new(name or group.name, "NODES")
     mod.node_group = group
     return mod
+
+
+def modifier_input(mod, name):
+    """(owner, property path) for layout.prop() and reading of a Geometry Nodes modifier input, or None."""
+    for item in mod.node_group.interface.items_tree:
+        if getattr(item, "item_type", "") == "SOCKET" and item.in_out == "INPUT" and item.name == name:
+            props = getattr(mod, "properties", None)
+            if props is not None and hasattr(props, "inputs"):  # Blender 5.x
+                return getattr(props.inputs, item.identifier), "value"
+            return mod, f'["{item.identifier}"]'
+    return None
+
+
+def get_modifier_input(mod, name):
+    found = modifier_input(mod, name)
+    if found is None:
+        return None
+    owner, path = found
+    return owner.value if path == "value" else mod[path[2:-2]]
 
 
 def set_modifier_input(mod, name, value):
@@ -192,3 +264,4 @@ def set_modifier_input(mod, name, value):
 
 # v0.2 groups live in geo_v02.py (imported last: they use the constants above)
 from .geo_v02 import edge_distance, gravity_streaks, erode_edges, pipe_run, panel_cells  # noqa: E402,F401
+from .geo_bevel import shading_bevel  # noqa: E402,F401

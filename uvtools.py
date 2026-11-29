@@ -494,3 +494,107 @@ def fill_gaps(px, covered, nearest=None):
     out = flat[nearest].reshape(px.shape)
     out[covered] = px[covered]
     return out
+
+
+# ---- v0.9: place faces on a strip of a trim sheet ---------------------------------------------------------------
+def fit_to_strip(obj, v_min, v_max, aspect=1.0, turn=False, flip=False, uv_name=None, u_start=0.0):
+    """Lay the UV islands of the selected faces (all faces when none is selected) onto one horizontal strip of a
+    trim sheet: each island is turned so that its long side runs along U, scaled so that it spans v_min..v_max, and
+    moved to start at u_start. The scale along U follows from the faces' real size and the sheet's `aspect` (image
+    width / height), so the texels are square whatever the unwrap's own proportions were; U may run past 1, where
+    the strip repeats. turn: the short side along U instead. flip: half a turn (upside down). The islands must
+    already be unwrapped. Works in Object and Edit Mode.
+    Returns the number of islands placed."""
+    mesh = obj.data
+    edit = obj.mode == "EDIT"
+    bm = bmesh.from_edit_mesh(mesh) if edit else bmesh.new()
+    if not edit:
+        bm.from_mesh(mesh)
+    layer = bm.loops.layers.uv.get(uv_name) if uv_name else bm.loops.layers.uv.active
+    if layer is None:
+        if not edit:
+            bm.free()
+        raise RuntimeError("The mesh has no UV map")
+    faces = [f for f in bm.faces if f.select] or list(bm.faces)
+    chosen = set(faces)
+    seen, islands = set(), []
+    for f0 in faces:                                   # islands: faces joined across edges where the UVs agree
+        if f0 in seen:
+            continue
+        seen.add(f0)
+        stack, isl = [f0], []
+        while stack:
+            f = stack.pop()
+            isl.append(f)
+            for l in f.loops:
+                for o in l.link_loops:                 # the same edge in the neighbouring faces
+                    g = o.face
+                    if g in seen or g not in chosen:
+                        continue
+                    a0, a1 = l[layer].uv, l.link_loop_next[layer].uv
+                    b0, b1 = o[layer].uv, o.link_loop_next[layer].uv
+                    same = ((a0 - b1).length < 1e-5 and (a1 - b0).length < 1e-5) or \
+                           ((a0 - b0).length < 1e-5 and (a1 - b1).length < 1e-5)
+                    if same:
+                        seen.add(g)
+                        stack.append(g)
+        islands.append(isl)
+    world = obj.matrix_world.to_3x3()
+    placed = 0
+    for isl in islands:
+        loops = [l for f in isl for l in f.loops]
+        uv = np.array([l[layer].uv[:] for l in loops], np.float64)
+        duv = np.array([(l.link_loop_next[layer].uv - l[layer].uv)[:] for l in loops], np.float64)
+        length = np.array([(world @ (l.link_loop_next.vert.co - l.vert.co)).length for l in loops], np.float64)
+        # the direction most of the edges run in (by their real length) becomes an axis of the strip
+        deg = np.degrees(np.arctan2(duv[:, 1], duv[:, 0])) % 180.0
+        ok = np.hypot(duv[:, 0], duv[:, 1]) > 1e-9
+        if not ok.any():
+            continue
+        best, best_len = 0.0, -1.0
+        for a in np.unique(np.round(deg[ok], 1)):
+            near = np.minimum(np.abs(deg - a), 180.0 - np.abs(deg - a)) < 2.0
+            total = float(length[near & ok].sum())
+            if total > best_len:
+                best, best_len = float(a), total
+        theta = -math.radians(best)
+        c, s_ = math.cos(theta), math.sin(theta)
+        turn_m = np.array([[c, s_], [-s_, c]])
+        quarter = np.array([[0.0, 1.0], [-1.0, 0.0]])
+        rot, drot = uv @ turn_m, duv @ turn_m
+
+        def metres_per_uv(d):
+            """Real length of one UV unit along each axis (least squares over the edges): an island that was
+            stretched before, for example by an earlier fit, is measured as it is on the model."""
+            sol = np.linalg.lstsq(d[ok] ** 2, length[ok] ** 2, rcond=None)[0]
+            a2, b2 = (float(x) if x > 1e-12 else 0.0 for x in sol)
+            if a2 <= 0.0 or b2 <= 0.0:
+                both = math.sqrt(max(a2, b2, 1e-12))
+                return both, both
+            return math.sqrt(a2), math.sqrt(b2)
+        mu, mv = metres_per_uv(drot)
+        ext = rot.max(0) - rot.min(0)
+        long_along_u = ext[0] * mu >= ext[1] * mv
+        if long_along_u == bool(turn):                  # the wrong side runs along U: a quarter turn
+            rot, drot = rot @ quarter, drot @ quarter
+            mu, mv = metres_per_uv(drot)
+        if flip:
+            rot = -rot
+        lo = rot.min(0)
+        ext = rot.max(0) - lo
+        if ext[1] * mv < 1e-9:
+            continue
+        k = (v_max - v_min) / (ext[1] * mv)             # V per metre
+        out = np.empty_like(rot)
+        out[:, 0] = u_start + (rot[:, 0] - lo[0]) * mu * k / max(aspect, 1e-6)
+        out[:, 1] = v_min + (rot[:, 1] - lo[1]) * mv * k
+        for l, (u_, v_) in zip(loops, out):
+            l[layer].uv = (u_, v_)
+        placed += 1
+    if edit:
+        bmesh.update_edit_mesh(mesh)
+    else:
+        bm.to_mesh(mesh)
+        bm.free()
+        mesh.update()
+    return placed

@@ -36,9 +36,146 @@ ENGINES = {
                   pack={}),
 }
 GAME_COLLECTION = "Grit Game Assets"
+# v0.9: file formats of the baked maps. TGA has no 16-bit mode: height and normal maps are written 8-bit there.
+FORMATS = {"PNG": ".png", "TARGA": ".tga", "TIFF": ".tif"}
 
 
-def export_engine_set(engine, images, results, out_dir, prefix, resolution, report=print):
+def is_map_file(value):
+    return isinstance(value, str) and value.lower().endswith(tuple(FORMATS.values()))
+
+
+# v0.8: the bake functions are generators. They yield a Step before each stage and a Bake for every Cycles bake,
+# and whoever drives them decides how the bake runs: run_steps() runs each one at once and blocks until it is done
+# (scripts, tests, background mode); the Bake PBR Maps operator starts Blender's own bake job for each, which keeps
+# the interface alive, and resumes the generator when the job has ended. Closing the generator (cancel) or
+# throwing into it runs the same clean-up as a finished bake.
+class Step:
+    """What the bake is doing now, and how far along it is (0..1)."""
+
+    def __init__(self, text, fraction=0.0):
+        self.text, self.fraction = text, fraction
+
+
+class Bake(Step):
+    """One Cycles bake. run('EXEC_DEFAULT') blocks; run('INVOKE_DEFAULT') starts the bake as a background job and
+    returns {'RUNNING_MODAL'} at once, and the generator must not be resumed before that job has ended."""
+
+    def __init__(self, text, fraction, objects, **kw):
+        super().__init__(text, fraction)
+        self.objects, self.kw = objects, kw
+
+    def run(self, mode="EXEC_DEFAULT"):
+        return _bake_op(self.objects, mode, **self.kw)
+
+
+def run_steps(gen, progress=None):
+    """Drive a bake generator to its end in this call. progress(step) is called for every step."""
+    try:
+        step = next(gen)
+        while True:
+            if progress is not None:
+                progress(step)
+            if isinstance(step, Bake):
+                try:
+                    step.run()
+                except Exception as e:           # let the generator restore the scene; it re-raises
+                    step = gen.throw(e)
+                    continue
+            step = next(gen)
+    except StopIteration as e:
+        return e.value
+
+
+def gpu_available():
+    """True when Cycles has a GPU device switched on in Preferences > System."""
+    try:
+        prefs = bpy.context.preferences.addons["cycles"].preferences
+        if prefs.compute_device_type == "NONE":
+            return False
+        for refresh in ("refresh_devices", "get_devices"):
+            if hasattr(prefs, refresh):
+                getattr(prefs, refresh)()
+                break
+        return any(d.use and d.type != "CPU" for d in prefs.devices)
+    except Exception:
+        return False
+
+
+def bake_device(choice):
+    """'GPU' or 'CPU' for scene.cycles.device. AUTO takes the GPU when one is set up."""
+    if choice == "GPU" or (choice == "AUTO" and gpu_available()):
+        return "GPU"
+    return "CPU"
+
+
+class _CleanMesh:
+    """Bake objects without Grit's helper faces, and keep a full copy of each ('high') to bake from.
+
+    Shading Bevel adds strips whose normals carry the bevel; Gravity Streaks and Edge Attribute subdivide to have
+    points for their masks. None of them changes the surface. Baking the object as it is would put all those
+    faces into the game-ready copy, and a tangent-space bake of a mesh onto itself cannot hold the bevel. So the
+    maps are baked onto the mesh without these modifiers, from the copy that has them (selected to active; both
+    have the same surface): the bevel ends up in the normal map, the streaks in the colour and roughness maps."""
+
+    def __init__(self, objs, enabled):
+        self.objs, self.enabled = objs, enabled
+        self.high, self.mods = {}, []
+
+    def __enter__(self):
+        if not self.enabled:
+            return self
+        from . import geo_groups as gg
+        helper = (gg.NG_BEVEL, gg.NG_STREAKS, gg.NG_EDGE_ATTR)
+        scene = bpy.context.scene
+        dg = bpy.context.evaluated_depsgraph_get()
+        for o in self.objs:
+            mods = [md for md in getattr(o, "modifiers", ()) if md.type == "NODES" and md.node_group is not None
+                    and md.node_group.name in helper and md.show_viewport]
+            if not mods:
+                continue
+            me = bpy.data.meshes.new_from_object(o.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+            h = bpy.data.objects.new(f"{o.name}__grit_high", me)
+            me.name = h.name
+            h.matrix_world = o.matrix_world.copy()
+            _copy_seed(o, h)
+            scene.collection.objects.link(h)
+            h.hide_render = True
+            self.high[o] = h
+            self.mods += mods
+        for md in self.mods:
+            md.show_viewport = False
+        if self.mods:
+            bpy.context.view_layer.update()
+        return self
+
+    def __exit__(self, *exc):
+        for md in self.mods:
+            try:
+                md.show_viewport = True
+            except ReferenceError:
+                pass
+        for h in self.high.values():
+            try:
+                me = h.data
+                bpy.data.objects.remove(h)
+                bpy.data.meshes.remove(me)
+            except ReferenceError:
+                pass
+        if self.mods:
+            bpy.context.view_layer.update()
+
+
+def _cage_distance(obj, fraction=1e-3):
+    """Ray start offset for a selected-to-active pass, as a fraction of the object's size: a thousandth when both
+    meshes have the same surface, more for a real high-poly."""
+    co = np.empty(len(obj.data.vertices) * 3, np.float32)
+    obj.data.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    size = float((co.max(0) - co.min(0)).max()) if len(co) else 1.0
+    return max(size * max(abs(x) for x in obj.matrix_world.to_scale()) * fraction, 1e-5)
+
+
+def export_engine_set(engine, images, results, out_dir, prefix, resolution, report=print, file_format="PNG"):
     """Write the baked maps again with one engine's names and channel packing. Returns {suffix: path}."""
     spec = ENGINES[engine]
     folder = os.path.join(out_dir, spec["dir"])
@@ -48,7 +185,7 @@ def export_engine_set(engine, images, results, out_dir, prefix, resolution, repo
     for key, suffix in spec["copy"].items():
         src = results.get(key)
         if isinstance(src, str) and os.path.exists(src):
-            out[suffix] = os.path.join(folder, base + suffix + ".png")
+            out[suffix] = os.path.join(folder, base + suffix + os.path.splitext(src)[1])
             shutil.copyfile(src, out[suffix])
         elif key not in OPTIONAL_MAPS + ("height",):
             missing.append(key)
@@ -68,8 +205,8 @@ def export_engine_set(engine, images, results, out_dir, prefix, resolution, repo
         img.colorspace_settings.name = "Non-Color"
         img.alpha_mode = "CHANNEL_PACKED"      # alpha is data (smoothness), never premultiplied
         img.pixels.foreach_set(px.ravel())
-        out[suffix] = os.path.join(folder, base + suffix + ".png")
-        _save(img, out[suffix])
+        out[suffix] = os.path.join(folder, base + suffix + FORMATS[file_format])
+        _save(img, out[suffix], file_format)
         bpy.data.images.remove(img)
     report(f"{spec['label']} set: {len(out)} files -> {folder}")
     if missing:
@@ -305,6 +442,8 @@ def _pixels(img):
 
 
 def _save(img, path, fmt="PNG", depth="8"):
+    if fmt == "TARGA" and depth == "16":
+        depth = "8f"
     img.filepath_raw = path
     img.file_format = fmt
     s = bpy.context.scene.render.image_settings
@@ -367,17 +506,19 @@ def _copy_seed(src, dst):
         dst["grit_seed"] = src["grit_seed"]
 
 
-def _bake_op(tmps, **kw):
+def _bake_op(tmps, mode="EXEC_DEFAULT", **kw):
     # explicit context: the caller's override may still name the (now render-hidden) original object.
-    # Several objects bake into the same images in one call (Blender does not clear between them).
+    # Several objects bake into the same images in one call (Blender does not clear between them). The first
+    # object is the active one (the target of a selected-to-active bake).
     tmps = list(tmps) if isinstance(tmps, (list, tuple)) else [tmps]
     with bpy.context.temp_override(active_object=tmps[0], object=tmps[0], selected_objects=tmps,
                                    selected_editable_objects=tmps):
-        return bpy.ops.object.bake(**kw)
+        return bpy.ops.object.bake(mode, **kw)
 
 
 def _coverage(tmp, mats, uv_name, resolution):
-    """Bool (H, W) mask of the texels whose centre lies on a face in uv_name (one 1-sample Emit bake, margin 0)."""
+    """Bool (H, W) mask of the texels whose centre lies on a face in uv_name (one 1-sample Emit bake, margin 0).
+    A generator: use `covered = yield from _coverage(...)`."""
     scene = bpy.context.scene
     img = bpy.data.images.new("__grit_coverage", resolution, resolution, alpha=False, float_buffer=True, is_data=True)
     nodes = []
@@ -394,7 +535,7 @@ def _coverage(tmp, mats, uv_name, resolution):
             nodes.append((node, nt))
         scene.cycles.samples = 1
         with _EmitRewire(mats, "_coverage"):
-            _bake_op(tmp, type="EMIT", margin=0, uv_layer=uv_name)
+            yield Bake("Measuring the UV layout", 0.0, tmp, type="EMIT", margin=0, uv_layer=uv_name)
         return _pixels(img)[..., 0] > 0.5
     finally:
         scene.cycles.samples = old_samples
@@ -403,11 +544,38 @@ def _coverage(tmp, mats, uv_name, resolution):
         bpy.data.images.remove(img)
 
 
-def bake_pbr(obj, out_dir, resolution=1024, samples=16, margin=8, maps=MAPS, pack_orm=True,
-             directx_normal=False, prefix=None, report=print, uv_map=None, trim_safe_margin=True,
-             uv_mode="EXISTING", fill_gaps=True, engine="NONE", game_asset=False, normal_16bit=True,
-             vertex_masks=False, seam_mode="ANGLE"):
+def bake_pbr(*args, **kw):
+    """Bake the object's materials to PBR maps and return when it is done (see bake_pbr_steps for the arguments).
+    Returns {map: filepath} plus 'uv_map', 'margin' info."""
+    return run_steps(bake_pbr_steps(*args, **kw))
+
+
+def bake_pbr_steps(obj, out_dir, resolution=1024, samples=16, margin=8, maps=MAPS, pack_orm=True,
+                   directx_normal=False, prefix=None, report=print, uv_map=None, trim_safe_margin=True,
+                   uv_mode="EXISTING", fill_gaps=True, engine="NONE", game_asset=False, normal_16bit=True,
+                   vertex_masks=False, seam_mode="ANGLE", device="CPU", clean_mesh=True, sources=None,
+                   ray_distance=0.0, file_format="PNG"):
+    """bake_pbr as a generator of Step / Bake (see run_steps).
+
+    v0.8: device 'CPU', 'GPU' or 'AUTO'.
+    v0.9: clean_mesh: the object is baked without Grit's helper faces (Shading Bevel, the subdivision of Gravity
+    Streaks and Edge Attribute), from a copy that has them (see _CleanMesh). sources: other objects to bake FROM
+    (a high-poly, with their materials) onto obj, the low-poly; ray_distance is how far outside obj the rays start
+    for that (0 = 2 % of its size). file_format: a key of FORMATS."""
+    sources = [o for o in (sources or []) if o is not obj and o.type in ("MESH", "CURVE", "SURFACE", "FONT", "META")]
+    with _CleanMesh([obj], clean_mesh and not sources) as cm:
+        return (yield from _bake_pbr_steps(obj, out_dir, resolution, samples, margin, maps, pack_orm, directx_normal,
+                                           prefix, report, uv_map, trim_safe_margin, uv_mode, fill_gaps, engine,
+                                           game_asset, normal_16bit, vertex_masks, seam_mode, device,
+                                           sources or cm.high.get(obj), ray_distance if sources else None,
+                                           file_format))
+
+
+def _bake_pbr_steps(obj, out_dir, resolution, samples, margin, maps, pack_orm, directx_normal, prefix, report,
+                    uv_map, trim_safe_margin, uv_mode, fill_gaps, engine, game_asset, normal_16bit, vertex_masks,
+                    seam_mode, device, high, ray_distance, file_format):
     """Bake the object's materials to PBR maps. Returns {map: filepath} plus 'uv_map', 'margin' info.
+    high: None, the object's full copy, or the list of source objects of a high-to-low bake.
 
     v0.6: normal_16bit=False writes 8-bit normal maps; vertex_masks (with game_asset) also bakes the wear / grime
     / decal masks into the colour attribute 'GritMask' of the game-ready copy; seam_mode is passed to Game UV.
@@ -510,6 +678,26 @@ def bake_pbr(obj, out_dir, resolution=1024, samples=16, margin=8, maps=MAPS, pac
                "texture tile; use the trim sheet's own maps (Export Trim Sheet) or bake the 'UVUnique' layout")
     density = uvtools.texel_density(mesh, uv_name, resolution, obj.matrix_world, scene.unit_settings.scale_length)
     mats = [s.material for s in tmp.material_slots if s.material and s.material.node_tree]
+    target_mat = None
+    if isinstance(high, list):
+        # high to low: the maps come from the sources' materials; the low-poly only needs a material to hold the
+        # image the bake writes into
+        if not mats:
+            target_mat = bpy.data.materials.new(f"{prefix}__grit_target")
+            target_mat.use_nodes = True
+            mesh.materials.append(target_mat)
+            mats = [target_mat]
+        src_mats = [s.material for h in high for s in h.material_slots if s.material and s.material.node_tree]
+        if not src_mats:
+            bpy.data.objects.remove(tmp)
+            bpy.data.meshes.remove(mesh)
+            if target_mat is not None:
+                bpy.data.materials.remove(target_mat)
+            raise RuntimeError("The selected objects to bake from have no node materials")
+        mats = src_mats + mats
+        if not ray_distance:
+            ray_distance = _cage_distance(tmp, 0.02)
+        report(f"bake from {len(high)} object(s) onto '{obj.name}', rays start {ray_distance:.4g} outside it")
     mats = list(dict.fromkeys(mats))
     if not mats:
         bpy.data.objects.remove(tmp)
@@ -519,15 +707,20 @@ def bake_pbr(obj, out_dir, resolution=1024, samples=16, margin=8, maps=MAPS, pac
     results, images, nearest = {}, {}, None
     done = False
     try:
-        with _BakeScene([obj], [tmp], samples, margin):
-            results, images, nearest = _bake_maps(
+        with _BakeScene([obj], [tmp], samples, margin, device):
+            results, images, nearest = yield from _bake_maps(
                 [tmp], mats, uv_name, resolution, margin, maps, out_dir, prefix, pack_orm, directx_normal, engine,
-                fill_gaps and not trim_layout, normal_16bit, vertex_masks and game_asset, report)
+                fill_gaps and not trim_layout, normal_16bit, vertex_masks and game_asset, report, [high],
+                ray_distance, file_format)
         done = True
     finally:
+        if target_mat is not None:
+            if mesh.materials and mesh.materials[-1] == target_mat:
+                mesh.materials.pop(index=len(mesh.materials) - 1)
+            bpy.data.materials.remove(target_mat)
         if game_asset and done:
             pass                      # finished below, once the scene state is restored
-        elif keep_tmp:
+        elif keep_tmp and done:
             tmp.name = f"{obj.name}_bake_mesh"
             tmp.data.name = tmp.name
             tmp.hide_render = True
@@ -553,11 +746,17 @@ def bake_pbr(obj, out_dir, resolution=1024, samples=16, margin=8, maps=MAPS, pac
 
 
 class _BakeScene:
-    """Scene state for a bake: Cycles on the CPU, the originals hidden from the render (their copies replace them,
-    so AO and bevels are not occluded twice), the copies selected. Everything is put back on exit."""
+    """Scene state for a bake: Cycles on the chosen device, the originals hidden from the render (their copies
+    replace them, so AO and bevels are not occluded twice), the copies selected. Everything is put back on exit."""
 
-    def __init__(self, originals, tmps, samples, margin):
+    def __init__(self, originals, tmps, samples, margin, device="CPU"):
+        # game-ready copies of earlier bakes sit exactly on their objects: hidden too, or they shadow the bake
+        names = {o.name for o in originals}
+        copies = [o for o in bpy.context.scene.objects
+                  if o.get("grit_game_asset") in names and o not in originals and o not in tmps]
+        originals = list(originals) + copies
         self.originals, self.tmps, self.samples, self.margin = originals, tmps, samples, margin
+        self.device = bake_device(device)
 
     def __enter__(self):
         scene = bpy.context.scene
@@ -572,7 +771,7 @@ class _BakeScene:
         for o in self.originals:
             o.hide_render = True
         scene.render.engine = "CYCLES"
-        scene.cycles.device = "CPU"
+        scene.cycles.device = self.device
         scene.cycles.samples = self.samples
         scene.cycles.use_denoising = False
         for o in self.prev_sel:
@@ -613,20 +812,66 @@ class _BakeScene:
 
 
 def _bake_maps(tmps, mats, uv_name, resolution, margin, maps, out_dir, prefix, pack_orm, directx_normal, engine,
-               fill_gaps, normal_16bit, vertex_masks, report):
+               fill_gaps, normal_16bit, vertex_masks, report, highs=None, ray_distance=None, file_format="PNG"):
     """Bake every map of `maps` from the objects in tmps (all using UV layer uv_name) into one texture set and
-    save it. Call inside _BakeScene. Returns (results, images, nearest)."""
+    save it. Call inside _BakeScene. A generator (see Step / Bake); returns (results, images, nearest).
+    highs: per object, the objects to bake from (its full copy, see _CleanMesh, or the user's high-poly
+    meshes) or None to bake the object onto itself. ray_distance: how far outside the object the rays start for
+    those (None: a thousandth of its size, right for a copy with the same surface)."""
     scene = bpy.context.scene
     bake = scene.render.bake
     img_nodes = []
     results, images = {}, {}
     nearest = covered = None
+    highs = [list(h) if isinstance(h, (list, tuple)) else ([h] if h is not None else None)
+             for h in (highs or [None] * len(tmps))]
+    from_high = any(h for h in highs)
+    ext = FORMATS[file_format]
+    stages = len(maps) + (1 if vertex_masks else 0)
+
+    def each(label, frac, margin_px, **kw):
+        """The bakes for one map: one call for all objects, or one per object where some bake from a 'high'."""
+        if not from_high:
+            yield Bake(label, frac, tmps, margin=margin_px, uv_layer=uv_name, **kw)
+            return
+        # one bake per object: its own margin could run into another object's islands, so there is none when the
+        # gaps are filled afterwards anyway
+        own = margin_px if (len(tmps) == 1 or nearest is None) else 0
+        for k, (t, hs) in enumerate(zip(tmps, highs)):
+            if not hs:
+                yield Bake(label, frac, [t], margin=own, uv_layer=uv_name, use_clear=(k == 0), **kw)
+                continue
+            shown = [(h, h.hide_render) for h in hs]
+            for h in hs:
+                h.hide_render = False
+            # the target lies on (or just inside) the surface that is baked: no ray may see it, or it shadows
+            # that surface (a black AO map)
+            rays = [a for a in ("visible_camera", "visible_diffuse", "visible_glossy", "visible_transmission",
+                                "visible_volume_scatter", "visible_shadow") if hasattr(t, a)]
+            seen = [(a, getattr(t, a)) for a in rays]
+            for a in rays:
+                setattr(t, a, False)
+            try:
+                # a copy with the same surface is hit right where the ray starts; a real high-poly may lie
+                # anywhere inside the low-poly, so those rays have no limit
+                eps = ray_distance or _cage_distance(t)
+                yield Bake(label, frac, [t] + hs, margin=own, uv_layer=uv_name, use_clear=(k == 0),
+                           use_selected_to_active=True, cage_extrusion=eps,
+                           max_ray_distance=0.0 if ray_distance else eps * 2.0, **kw)
+            finally:
+                for a, was in seen:
+                    setattr(t, a, was)
+                for h, was in shown:
+                    h.hide_render = was
     try:
         if fill_gaps or "height" in maps:
-            covered = _coverage(tmps, mats, uv_name, resolution)
+            covered = yield from _coverage(tmps, mats, uv_name, resolution)
             if fill_gaps and covered.any() and not covered.all():
                 nearest = uvtools.nearest_index(covered)
-        for key in maps:
+        for stage, key in enumerate(maps):
+            label = f"Baking {key.replace('_', ' ')} ({stage + 1} of {len(maps)})"
+            frac = stage / stages
+            yield Step(label, frac)
             linear = key not in ("base_color", "emission")
             img = bpy.data.images.new(f"{prefix}_{key}", resolution, resolution, alpha=False,
                                       float_buffer=(key in ("height", "normal", "emission")), is_data=linear)
@@ -647,18 +892,24 @@ def _bake_maps(tmps, mats, uv_name, resolution, margin, maps, out_dir, prefix, p
                 img_nodes.append((node, nt))
             if key == "normal":
                 bake.normal_space = "TANGENT"
-                _bake_op(tmps, type="NORMAL", margin=margin, uv_layer=uv_name)
+                yield from each(label, frac, margin, type="NORMAL")
+                if from_high:
+                    px = _pixels(img)
+                    missed = px[..., :3].sum(axis=-1) < 0.05        # no hit: black is not a direction
+                    if missed.any():
+                        px[missed, 0], px[missed, 1], px[missed, 2] = 0.5, 0.5, 1.0
+                        img.pixels.foreach_set(px.ravel())
             elif key == "ao":
-                _bake_op(tmps, type="AO", margin=margin, uv_layer=uv_name)
+                yield from each(label, frac, margin, type="AO")
             elif key == "roughness":
-                _bake_op(tmps, type="ROUGHNESS", margin=margin, uv_layer=uv_name)
+                yield from each(label, frac, margin, type="ROUGHNESS")
             else:
                 with _EmitRewire(mats, key):
-                    _bake_op(tmps, type="EMIT", margin=margin, uv_layer=uv_name)
+                    yield from each(label, frac, margin, type="EMIT")
             images[key] = img
             if nearest is not None:
                 img.pixels.foreach_set(uvtools.fill_gaps(_pixels(img), covered, nearest).ravel())
-            path = os.path.join(out_dir, f"{prefix}_{key}.png")
+            path = os.path.join(out_dir, f"{prefix}_{key}{ext}")
             if key == "height":
                 # normalise height to 0..1, remember the range for displacement setups
                 px = _pixels(img)
@@ -671,7 +922,7 @@ def _bake_maps(tmps, mats, uv_name, resolution, margin, maps, out_dir, prefix, p
                 img.pixels.foreach_set(px.ravel())
                 with open(os.path.join(out_dir, f"{prefix}_height_range.json"), "w") as f:
                     json.dump({"min": lo, "max": hi}, f)
-                _save(img, path, depth="16")
+                _save(img, path, file_format, depth="16")
             elif key == "emission":
                 # HDR emission: store colour / peak in the PNG and the peak as the emission strength
                 px = _pixels(img)
@@ -682,24 +933,26 @@ def _bake_maps(tmps, mats, uv_name, resolution, margin, maps, out_dir, prefix, p
                 with open(os.path.join(out_dir, f"{prefix}_emission_strength.json"), "w") as f:
                     json.dump({"strength": max(peak, 1.0)}, f)
                 results["emission_strength"] = max(peak, 1.0)
-                _save(img, path)
+                _save(img, path, file_format)
             elif key == "normal":
                 ndepth = "16" if normal_16bit else "8f"
-                _save(img, path, depth=ndepth)
+                _save(img, path, file_format, depth=ndepth)
                 if directx_normal:
                     px = _pixels(img).copy()
                     px[..., 1] = 1.0 - px[..., 1]
                     dx = bpy.data.images.new(f"{prefix}_normal_dx", resolution, resolution, float_buffer=True, is_data=True)
                     dx.colorspace_settings.name = "Non-Color"
                     dx.pixels.foreach_set(px.ravel())
-                    p2 = os.path.join(out_dir, f"{prefix}_normal_dx.png")
-                    _save(dx, p2, depth=ndepth)
+                    p2 = os.path.join(out_dir, f"{prefix}_normal_dx{ext}")
+                    _save(dx, p2, file_format, depth=ndepth)
                     results["normal_dx"] = p2
             else:
-                _save(img, path)
+                _save(img, path, file_format)
             results[key] = path
             report(f"baked {key} -> {path}")
 
+        if from_high:
+            results["baked_from"] = "high"
         if pack_orm and all(k in images for k in ("ao", "roughness", "metallic")):
             ao, ro, me = (_pixels(images[k]) for k in ("ao", "roughness", "metallic"))
             orm = np.ones_like(ao)
@@ -707,12 +960,13 @@ def _bake_maps(tmps, mats, uv_name, resolution, margin, maps, out_dir, prefix, p
             oi = bpy.data.images.new(f"{prefix}_orm", resolution, resolution, alpha=False, is_data=True)
             oi.colorspace_settings.name = "Non-Color"
             oi.pixels.foreach_set(orm.ravel())
-            p = os.path.join(out_dir, f"{prefix}_orm.png")
-            _save(oi, p)
+            p = os.path.join(out_dir, f"{prefix}_orm{ext}")
+            _save(oi, p, file_format)
             results["orm"] = p
             report(f"packed ORM -> {p}")
         if engine:
-            results["engine_files"] = export_engine_set(engine, images, results, out_dir, prefix, resolution, report)
+            results["engine_files"] = export_engine_set(engine, images, results, out_dir, prefix, resolution, report,
+                                                        file_format)
         if vertex_masks:
             # the same wear / grime / decal masks as the 'masks' map, per face corner: engines can drive a tiling
             # material with them on assets too large for unique textures
@@ -728,7 +982,7 @@ def _bake_maps(tmps, mats, uv_name, resolution, margin, maps, out_dir, prefix, p
             bake.target = "VERTEX_COLORS"
             try:
                 with _EmitRewire(mats, "masks"):
-                    _bake_op(tmps, type="EMIT")
+                    yield from each("Baking vertex masks", len(maps) / stages, 0, type="EMIT")
             finally:
                 bake.target = "IMAGE_TEXTURES"
             results["vertex_masks"] = VERTEX_MASK_ATTR
@@ -749,13 +1003,29 @@ def _write_report(out_dir, prefix, results, resolution, engine, mats, objects=No
                        engine_files={k: os.path.basename(v) for k, v in results.get("engine_files", {}).items()},
                        material_ids={m.name: [round(c, 4) for c in id_color(i)[:3]] for i, m in enumerate(mats)}
                        if "id" in results else None,
-                       maps={k: os.path.basename(v) for k, v in results.items() if isinstance(v, str) and v.endswith(".png")}),
+                       maps={k: os.path.basename(v) for k, v in results.items() if is_map_file(v)}),
                   f, indent=1)
 
 
-def bake_set(objs, out_dir, name, resolution=1024, samples=16, margin=8, maps=MAPS, pack_orm=True,
-             directx_normal=False, report=print, fill_gaps=True, engine="NONE", normal_16bit=True,
-             vertex_masks=False, seam_mode="ANGLE"):
+def bake_set(*args, **kw):
+    """Bake several objects into one texture set and return when it is done (see bake_set_steps)."""
+    return run_steps(bake_set_steps(*args, **kw))
+
+
+def bake_set_steps(objs, out_dir, name, resolution=1024, samples=16, margin=8, maps=MAPS, pack_orm=True,
+                   directx_normal=False, report=print, fill_gaps=True, engine="NONE", normal_16bit=True,
+                   vertex_masks=False, seam_mode="ANGLE", device="CPU", clean_mesh=True, file_format="PNG"):
+    """bake_set as a generator of Step / Bake (see run_steps); device, clean_mesh and file_format as in
+    bake_pbr_steps."""
+    objs = [o for o in dict.fromkeys(objs) if o.type in ("MESH", "CURVE")]
+    with _CleanMesh(objs, clean_mesh) as cm:
+        return (yield from _bake_set_steps(objs, out_dir, name, resolution, samples, margin, maps, pack_orm,
+                                           directx_normal, report, fill_gaps, engine, normal_16bit, vertex_masks,
+                                           seam_mode, device, cm.high, file_format))
+
+
+def _bake_set_steps(objs, out_dir, name, resolution, samples, margin, maps, pack_orm, directx_normal, report,
+                    fill_gaps, engine, normal_16bit, vertex_masks, seam_mode, device, highs, file_format):
     """Bake several objects into ONE texture set (a shared atlas), named `name`.
 
     Every object is copied with its modifiers applied; each copy is unwrapped on its own (Game UV), then all
@@ -802,11 +1072,12 @@ def bake_set(objs, out_dir, name, resolution=1024, samples=16, margin=8, maps=MA
         mats = list(dict.fromkeys(mats))
         if not mats:
             raise RuntimeError("The objects have no node materials to bake")
-        with _BakeScene([o for o, _t in tmps], [t for _o, t in tmps], samples, margin):
-            results, _images, nearest = _bake_maps(
+        with _BakeScene([o for o, _t in tmps], [t for _o, t in tmps], samples, margin, device):
+            results, _images, nearest = yield from _bake_maps(
                 [t for _o, t in tmps], mats, uv_name, resolution, margin, maps, out_dir, prefix, pack_orm,
-                directx_normal, engine, fill_gaps, normal_16bit, vertex_masks, report)
-    except Exception:
+                directx_normal, engine, fill_gaps, normal_16bit, vertex_masks, report,
+                [highs.get(o) for o, _t in tmps], None, file_format)
+    except BaseException:                 # GeneratorExit too: a cancelled bake leaves no copies behind
         for _o, t in tmps:
             me = t.data
             bpy.data.objects.remove(t)

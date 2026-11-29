@@ -1,5 +1,78 @@
 # Changelog
 
+## 0.9.0
+
+### Added
+- **Bake onto Clean Mesh** (replaces "Bevel into Normal Map"): the faces Shading Bevel, Gravity Streaks and Edge
+  Attribute add are left out of the baked mesh, and every map is baked from the full object onto the mesh without
+  them. The game-ready copy keeps the object's own topology.
+- **Bake: Selected onto Active**: high-poly to low-poly. The selected objects' materials and shape are baked onto
+  the active object's UV map; **Ray Distance** sets where the rays start. The low-poly needs no material.
+- **Format**: PNG, TGA or TIFF for the baked maps and engine sets.
+- **Fit to Trim Strip** (Trims & Pipes): lays the selected faces' UV islands onto a strip of any trim sheet, with
+  square texels from the faces' real size.
+- **Break Repetition** on Apply Hard-Surface Material and Add Imperfection Layer: a second, differently placed
+  copy of the imperfection map is mixed in through a noise mask.
+
+### Fixed
+- **Black AO on a second bake.** The game-ready copy of an earlier bake sits exactly on its object and shadowed
+  it. Copies are now hidden from the render while their object is baked.
+- **Release workflow.** The build job stops with a clear message when a tag does not match the version in the
+  manifest (a tag on an older commit used to build that older version and then fail to publish).
+
+### Changed
+- **Blender 4.5 is the minimum** (was 4.2). Shading Bevel and Keep Shading need the Set Mesh Normal node, which
+  4.2 does not have. The tests run on 4.5.17 and 5.2.5.
+- `bake_pbr` / `bake_set`: `bevel_normal` is now `clean_mesh`; new `sources`, `ray_distance`, `file_format`.
+
+## 0.8.0
+
+### Added
+- **Shading Bevel** (Geometry > Add Shading Bevel, Blender 4.5+): an adjustable bevel on every hard edge, made
+  from normals alone. Faces are split in their own plane into an inner face, edge strips and corner patches; the
+  shape, the silhouette, the UV maps and Grit's edge distances stay exact. Width, Strength, Corner (round or
+  mitred), Min Angle, Flatten (flat facets with soft bands on smooth surfaces), Concave, Max Width. Writes the
+  face-corner attribute `grit_bevel` (1 on the edge, 0 where the bevel ends).
+- **Bevel into Normal Map**: an object with a Shading Bevel is baked without the bevel faces, and the bevel is
+  baked into the tangent-space normal map (a selected-to-active pass from the bevelled mesh). The game-ready copy
+  keeps the low-poly topology. Works for single objects and shared texture sets.
+- **Keep Blender Responsive**: the bake runs map by map as Blender's background bake jobs, with a progress bar
+  and a Stop button in the Bake section; Esc cancels. A cancelled or failed bake restores the scene.
+- **Device**: bake on the GPU, the CPU, or automatically on the GPU when Cycles has one set up.
+
+### Changed
+- The bundled texture maps are now **CC0 1.0** (were CC BY-SA 4.0), following the textures repository. The
+  manifest declares `GPL-3.0-or-later` and `CC0-1.0`.
+- `bake.bake_pbr` and `bake.bake_set` are thin wrappers around the generators `bake_pbr_steps` and
+  `bake_set_steps`; `bake.run_steps` drives them. Their results are unchanged.
+- Modifier order: Edge Distance, Shading Bevel, Edge Attribute, Gravity Streaks, all pinned behind Smooth by
+  Angle.
+
+### Known limits
+- The background bake and GPU baking have not been run in a live Blender window; the tests stand in for Blender's
+  bake job. Switch Keep Blender Responsive off if a bake misbehaves.
+- The game-ready copy still contains the faces Gravity Streaks and Edge Attribute add when they subdivide.
+
+## 0.7.1
+
+### Fixed
+- **Shading changed when a layer was added.** Gravity Streaks (added by the gravity grime, rust streak and oil
+  leak layers and by some presets) and the legacy Edge Attribute subdivide the mesh. The new points inside each
+  face have the flat face normal, so a smooth-shaded object turned into flat facets with a narrow shading bevel
+  along every smooth edge. Both modifiers now have **Keep Shading** (on by default, Blender 4.5 and newer): the
+  normals are captured before the subdivision and written back, so the object is shaded as before.
+- **Modifier order.** Grit's edge modifiers must come after "Smooth by Angle", but Blender keeps that one pinned
+  to the end, so they stayed in front of it. They are now pinned too and placed behind it. Objects from older
+  files get a warning in the panel with a **Fix Modifier Order** button; baking fixes the order as well.
+- **Upgrading broke existing scenes.** When a newer Grit rebuilt its node groups in an older file, every Grit
+  group node in existing materials lost its links and values, and Geometry Nodes modifiers lost their settings.
+  Groups are now rebuilt without changing their sockets; inputs that are new get their default value.
+- Workflow: the tag build has permission to create the release.
+
+### Known limits
+- Blender 4.2 has no node to set normals, so Keep Shading does nothing there and the facet look remains.
+- Erode Edges, Panel Cells and Greebles change the surface on purpose and are not covered by Keep Shading.
+
 ## 0.7.0
 
 ### Wear and tear on decals

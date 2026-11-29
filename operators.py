@@ -32,6 +32,10 @@ class GRIT_OT_apply_hard_surface(bpy.types.Operator):
     geometry_effects: BoolProperty(name="Geometry Effects", default=True,
                                    description="Add the preset's Geometry Nodes effects (gravity streaks, erosion)")
     imperf_scale: FloatProperty(name="Imperfection Scale", default=1.0, min=0.01, max=100.0)
+    break_tiling: FloatProperty(
+        name="Break Repetition", default=1.0, min=0.0, max=1.0, subtype="FACTOR",
+        description="Hide the repetition of the imperfection map on large surfaces: a second, differently placed copy of it "
+                    "is mixed in through a noise mask (one more texture lookup). 0 = off")
     all_materials: BoolProperty(name="Apply to All Materials", default=False,
                                 description="Keep every material slot and inject the preset's wear into each one "
                                             "(per-material wear role: paint / metal / rubber / other)")
@@ -55,7 +59,8 @@ class GRIT_OT_apply_hard_surface(bpy.types.Operator):
             materials.apply_hard_surface(o, self.preset, imperf_path=(s.imperfection_map if s.imperfection_map != "NONE" else None),
                                          edge_mode=self.edge_mode, imperf_scale=self.imperf_scale,
                                          layers=self.layers, geometry_effects=self.geometry_effects,
-                                         all_materials=self.all_materials, material_border=self.material_border)
+                                         all_materials=self.all_materials, material_border=self.material_border,
+                                         break_tiling=self.break_tiling)
         self.report({"INFO"}, f"Grit: applied '{materials.PRESETS[self.preset]['label']}' to {len(objs)} object(s)")
         return {"FINISHED"}
 
@@ -72,6 +77,10 @@ class GRIT_OT_add_imperfection(bpy.types.Operator):
     strength: FloatProperty(name="Strength", default=1.0, min=0.0, max=1.0)
     color_overlay: FloatProperty(name="Color Overlay", default=0.0, min=0.0, max=1.0,
                                  description="Blend the map's own colours over the base colour")
+    break_tiling: FloatProperty(
+        name="Break Repetition", default=1.0, min=0.0, max=1.0, subtype="FACTOR",
+        description="Hide the repetition of the imperfection map on large surfaces: a second, differently placed copy of it "
+                    "is mixed in through a noise mask (one more texture lookup). 0 = off")
     all_materials: BoolProperty(name="All Materials", default=False,
                                 description="Add the layer to every material of the object (shared seed, so the "
                                             "pattern continues across material borders)")
@@ -94,7 +103,7 @@ class GRIT_OT_add_imperfection(bpy.types.Operator):
 
         def one(_i=None, _m=None):
             materials.add_imperfection_layer(o, self.map, self.scale, self.rotation, self.blend,
-                                             self.strength, self.color_overlay)
+                                             self.strength, self.color_overlay, break_tiling=self.break_tiling)
         materials.for_each_material(o, one) if self.all_materials else one()
         return {"FINISHED"}
 
@@ -219,93 +228,259 @@ class GRIT_OT_add_greebles(bpy.types.Operator):
         return {"FINISHED"}
 
 
+# ---- bake: progress shown in the panel, and the state of the background bake -------------------------------
+_BAKE = {"running": False, "done": False, "cancelled": False}
+
+
+def _on_bake_done(*_args):
+    _BAKE["done"] = True
+
+
+def _on_bake_cancel(*_args):
+    _BAKE["cancelled"] = True
+
+
+def _watch_bake(on):
+    for handlers, fn in ((bpy.app.handlers.object_bake_complete, _on_bake_done),
+                         (bpy.app.handlers.object_bake_cancel, _on_bake_cancel)):
+        while fn in handlers:
+            handlers.remove(fn)
+        if on:
+            handlers.append(fn)
+
+
+def _job_running():
+    return bpy.app.is_job_running("OBJECT_BAKE")
+
+
+def _show_progress(context, text, fraction=0.0):
+    """Status line of the Bake section (empty text hides it), also in Blender's status bar."""
+    wm = context.window_manager
+    wm.grit_bake_status = text
+    wm.grit_bake_progress = min(max(fraction, 0.0), 1.0)
+    try:
+        context.workspace.status_text_set(f"Grit: {text}  (Esc cancels)" if text else None)
+    except Exception:
+        pass
+    for win in wm.windows:
+        for area in win.screen.areas:
+            if area.type in {"VIEW_3D", "PROPERTIES"}:
+                area.tag_redraw()
+
+
 class GRIT_OT_bake_pbr(bpy.types.Operator):
-    """Bake the active object's materials to PBR maps (Cycles), or all selected objects into one shared set"""
+    """Bake the active object's materials to PBR maps (Cycles), or all selected objects into one shared set.
+    With 'Keep Blender Responsive' the maps are baked one after another as background jobs: the interface stays
+    usable, the Bake section shows the progress and Esc cancels"""
     bl_idname = "grit.bake_pbr"
     bl_label = "Bake PBR Maps"
     bl_options = {"REGISTER"}
-
-    def _bake_selected(self, context, maps, note):
-        s = context.scene.grit
-        objs = [o for o in context.selected_objects if o.type in {"MESH", "CURVE"} and not o.get("grit_game_asset")]
-        if len(objs) < 2:
-            self.report({"ERROR"}, "Grit: select two or more objects for a shared texture set")
-            return {"CANCELLED"}
-        try:
-            res = bake.bake_set(objs, s.bake_output, s.bake_set_name or "Set", int(s.bake_resolution),
-                                s.bake_samples, s.bake_margin, maps, s.bake_pack_orm, s.bake_directx_normal,
-                                report=note, fill_gaps=s.bake_fill_gaps, engine=s.bake_engine,
-                                normal_16bit=s.bake_normal_16bit, vertex_masks=s.bake_vertex_masks,
-                                seam_mode=s.uv_seam_mode)
-        except RuntimeError as e:
-            self.report({"ERROR"}, str(e))
-            return {"CANCELLED"}
-        n = sum(1 for v in res.values() if isinstance(v, str) and v.endswith(".png"))
-        d = res.get("texel_density")
-        self.report({"INFO"}, f"Grit: {len(res['game_assets'])} objects baked into one set of {n} maps"
-                              + (f" at {d:.0f} px/m" if d else "") + f" ({bpy.path.abspath(s.bake_output)})")
-        return {"FINISHED"}
 
     @classmethod
     def poll(cls, context):
         o = context.active_object
         return o is not None and o.type in {"MESH", "CURVE"}
 
-    def execute(self, context):
+    # ---- what to bake: a generator of bake steps and what to do with its result ---------------------------------
+    def _plan(self, context):
         s = context.scene.grit
         maps = [m for m in bake.MAPS + bake.OPTIONAL_MAPS if getattr(s, "bake_" + m, False)]
         if not maps:
             self.report({"ERROR"}, "No maps selected")
-            return {"CANCELLED"}
+            return None
         if s.bake_output.startswith("//") and not bpy.data.filepath:
             self.report({"ERROR"}, "Save the .blend first or choose an absolute output folder")
-            return {"CANCELLED"}
+            return None
         msgs = []
 
         def note(m):
             print("[grit]", m)
             msgs.append(m)
+        for o in ([context.active_object] if s.bake_scope == "ACTIVE" else context.selected_objects):
+            if o is not None and o.type == "MESH":
+                materials.order_modifiers(o)          # a 'Smooth by Angle' added after Grit's modifiers
         if s.bake_scope == "SELECTED":
-            return self._bake_selected(context, maps, note)
+            objs = [o for o in context.selected_objects
+                    if o.type in {"MESH", "CURVE"} and not o.get("grit_game_asset")]
+            if len(objs) < 2:
+                self.report({"ERROR"}, "Grit: select two or more objects for a shared texture set")
+                return None
+            gen = bake.bake_set_steps(objs, s.bake_output, s.bake_set_name or "Set", int(s.bake_resolution),
+                                      s.bake_samples, s.bake_margin, maps, s.bake_pack_orm, s.bake_directx_normal,
+                                      report=note, fill_gaps=s.bake_fill_gaps, engine=s.bake_engine,
+                                      normal_16bit=s.bake_normal_16bit, vertex_masks=s.bake_vertex_masks,
+                                      seam_mode=s.uv_seam_mode, device=s.bake_device,
+                                      clean_mesh=s.bake_clean_mesh, file_format=s.bake_file_format)
+
+            def finish(res):
+                n = sum(1 for v in res.values() if bake.is_map_file(v))
+                d = res.get("texel_density")
+                self.report({"INFO"}, f"Grit: {len(res['game_assets'])} objects baked into one set of {n} maps"
+                                      + (f" at {d:.0f} px/m" if d else "") + f" ({bpy.path.abspath(s.bake_output)})")
+            return gen, finish
         # the UV name is a scene setting (Game UV sets it to 'UVGame'), but layers belong to objects: an object
         # without that layer bakes into its active render UV instead of failing
+        obj = context.active_object
+        sources = None
+        if s.bake_scope == "HIGH_LOW":
+            sources = [o for o in context.selected_objects if o is not obj and o.type in {"MESH", "CURVE"}]
+            if obj.type != "MESH" or not sources:
+                self.report({"ERROR"}, "Grit: select the high-poly object(s), then the low-poly mesh last (active)")
+                return None
         uv_pick = s.bake_uv_map or None
         if uv_pick:
-            ev = context.active_object.evaluated_get(context.evaluated_depsgraph_get()).data
+            ev = obj.evaluated_get(context.evaluated_depsgraph_get()).data
             layers = getattr(ev, "uv_layers", None)
             if layers is not None and uv_pick not in layers:
-                note(f"Grit: warning: '{context.active_object.name}' has no UV map '{uv_pick}'; using its "
-                     "active render UV map")
+                note(f"Grit: warning: '{obj.name}' has no UV map '{uv_pick}'; using its active render UV map")
                 uv_pick = None
+        gen = bake.bake_pbr_steps(obj, s.bake_output, int(s.bake_resolution), s.bake_samples,
+                                  s.bake_margin, maps, s.bake_pack_orm, s.bake_directx_normal,
+                                  report=note,
+                                  uv_map=uv_pick, trim_safe_margin=s.bake_trim_safe_margin,
+                                  uv_mode=s.bake_uv_mode, fill_gaps=s.bake_fill_gaps,
+                                  engine=s.bake_engine, game_asset=s.bake_game_asset,
+                                  normal_16bit=s.bake_normal_16bit, vertex_masks=s.bake_vertex_masks,
+                                  seam_mode=s.uv_seam_mode, device=s.bake_device,
+                                  clean_mesh=s.bake_clean_mesh, sources=sources,
+                                  ray_distance=s.bake_ray_distance, file_format=s.bake_file_format)
+
+        def finish(res):
+            if s.bake_make_material and not s.bake_game_asset:
+                bake.build_baked_material(obj, res)
+            d = res.get("texel_density")
+            dens = ""
+            if d:
+                want = uvtools.resolution_for_density(d, int(s.bake_resolution), s.texel_target)
+                dens = f", {d:.0f} px/m"
+                if want and want != int(s.bake_resolution):
+                    dens += f" ({want} px gives {s.texel_target:.0f} px/m)"
+            for m in msgs:   # things the user has to know about, not just the console
+                if "warning" in m.lower() or "_bake_mesh" in m or "-> baking into" in m:
+                    self.report({"WARNING"}, m.replace("Grit: warning: ", "Grit: "))
+            n = sum(1 for v in res.values() if bake.is_map_file(v))
+            self.report({"INFO"}, f"Grit: baked {n} maps (UV '{res['uv_map']}'{dens}, margin {res['margin']}px, "
+                                  f"{res['margin_reason']}{', gaps filled' if res.get('gap_fill') else ''}"
+                                  f"{', onto the clean mesh' if res.get('baked_from') and not sources else ''}"
+                                  f"{', from the selected objects' if sources else ''}) to "
+                                  f"{bpy.path.abspath(s.bake_output)}"
+                                  + (f"; game-ready copy '{res['game_asset']}'" if res.get("game_asset") else ""))
+        return gen, finish
+
+    # ---- blocking: scripts, background mode, or the option switched off -----------------------------------------
+    def execute(self, context):
+        if _BAKE["running"]:
+            self.report({"ERROR"}, "Grit: a bake is already running")
+            return {"CANCELLED"}
+        plan = self._plan(context)
+        if plan is None:
+            return {"CANCELLED"}
+        gen, finish = plan
+        wm = context.window_manager
+        wm.progress_begin(0, 100)
         try:
-            res = bake.bake_pbr(context.active_object, s.bake_output, int(s.bake_resolution), s.bake_samples,
-                                s.bake_margin, maps, s.bake_pack_orm, s.bake_directx_normal,
-                                report=note,
-                                uv_map=uv_pick, trim_safe_margin=s.bake_trim_safe_margin,
-                                uv_mode=s.bake_uv_mode, fill_gaps=s.bake_fill_gaps,
-                                engine=s.bake_engine, game_asset=s.bake_game_asset,
-                                normal_16bit=s.bake_normal_16bit, vertex_masks=s.bake_vertex_masks,
-                                seam_mode=s.uv_seam_mode)
+            res = bake.run_steps(gen, progress=lambda st: wm.progress_update(int(st.fraction * 100)))
         except RuntimeError as e:
             self.report({"ERROR"}, str(e))
             return {"CANCELLED"}
-        if s.bake_make_material and not s.bake_game_asset:
-            bake.build_baked_material(context.active_object, res)
-        d = res.get("texel_density")
-        dens = ""
-        if d:
-            want = uvtools.resolution_for_density(d, int(s.bake_resolution), s.texel_target)
-            dens = f", {d:.0f} px/m"
-            if want and want != int(s.bake_resolution):
-                dens += f" ({want} px gives {s.texel_target:.0f} px/m)"
-        for m in msgs:   # things the user has to know about, not just the console
-            if "warning" in m.lower() or "_bake_mesh" in m or "-> baking into" in m:
-                self.report({"WARNING"}, m.replace("Grit: warning: ", "Grit: "))
-        n = sum(1 for v in res.values() if isinstance(v, str) and v.endswith(".png"))
-        self.report({"INFO"}, f"Grit: baked {n} maps (UV '{res['uv_map']}'{dens}, margin {res['margin']}px, "
-                              f"{res['margin_reason']}{', gaps filled' if res.get('gap_fill') else ''}) to "
-                              f"{bpy.path.abspath(s.bake_output)}"
-                              + (f"; game-ready copy '{res['game_asset']}'" if res.get("game_asset") else ""))
+        finally:
+            wm.progress_end()
+        finish(res)
+        return {"FINISHED"}
+
+    # ---- in the background: one Blender bake job per map --------------------------------------------------------
+    def invoke(self, context, event):
+        s = context.scene.grit
+        if bpy.app.background or context.window is None or not s.bake_background:
+            return self.execute(context)
+        if _BAKE["running"] or _job_running():
+            self.report({"ERROR"}, "Grit: a bake is already running")
+            return {"CANCELLED"}
+        plan = self._plan(context)
+        if plan is None:
+            return {"CANCELLED"}
+        self._gen, self._finish = plan
+        self._waiting = False
+        self._idle = 0
+        _BAKE.update(running=True, done=False, cancelled=False)
+        _watch_bake(True)
+        wm = context.window_manager
+        self._timer = wm.event_timer_add(0.2, window=context.window)
+        wm.modal_handler_add(self)
+        _show_progress(context, "Preparing the bake", 0.0)
+        return {"RUNNING_MODAL"}
+
+    def _end(self, context, result=None, error=None, cancelled=False):
+        try:
+            self._gen.close()                    # restores the scene if the bake did not run to its end
+        except Exception as e:
+            print("[grit] clean-up after the bake:", e)
+        if getattr(self, "_timer", None) is not None:
+            context.window_manager.event_timer_remove(self._timer)
+            self._timer = None
+        _watch_bake(False)
+        _BAKE.update(running=False, done=False, cancelled=False)
+        _show_progress(context, "")
+        if error is not None:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        if cancelled or result is None:
+            self.report({"WARNING"}, "Grit: bake cancelled; nothing was changed")
+            return {"CANCELLED"}
+        self._finish(result)
+        return {"FINISHED"}
+
+    def modal(self, context, event):
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}              # everything else goes to Blender: the interface stays usable
+        running = _job_running()
+        if _BAKE["cancelled"]:                   # Esc in Blender's bake job, or the Stop button
+            if running:
+                return {"PASS_THROUGH"}          # the job is still winding down / finishing its map
+            return self._end(context, cancelled=True)
+        if self._waiting:                        # a bake job is running
+            self._idle = 0 if running else self._idle + 1
+            # normally the 'bake complete' handler says so; a job that is gone for three ticks has ended too
+            if not (_BAKE["done"] and not running) and self._idle < 3:
+                return {"PASS_THROUGH"}
+            self._waiting = False
+        try:
+            while True:                          # up to the next bake that runs as a job
+                step = next(self._gen)
+                _show_progress(context, step.text, step.fraction)
+                if not isinstance(step, bake.Bake):
+                    continue
+                _BAKE.update(done=False, cancelled=False)
+                started = step.run("INVOKE_DEFAULT")
+                if "RUNNING_MODAL" in started:
+                    self._waiting, self._idle = True, 0
+                    return {"PASS_THROUGH"}
+                if "FINISHED" not in started:    # Blender would not start it as a job: bake this one here
+                    step.run("EXEC_DEFAULT")
+        except StopIteration as e:
+            return self._end(context, result=e.value)
+        except Exception as e:                   # a failed bake: the scene is restored in _end
+            return self._end(context, error=e)
+
+    def cancel(self, context):                   # Blender ends the operator (file load, quit)
+        if getattr(self, "_gen", None) is not None:
+            self._end(context, cancelled=True)
+
+
+class GRIT_OT_bake_cancel(bpy.types.Operator):
+    """Stop the background bake after the map that is being baked (Esc stops that map at once). Nothing is
+    changed by a stopped bake"""
+    bl_idname = "grit.bake_cancel"
+    bl_label = "Stop"
+
+    def execute(self, context):
+        if _BAKE["running"] and not _BAKE["cancelled"]:
+            _BAKE["cancelled"] = True
+            _show_progress(context, "Stopping after this map", context.window_manager.grit_bake_progress)
+        else:                                    # nothing is running any more: clear a stale progress line
+            _watch_bake(False)
+            _BAKE.update(running=False, done=False, cancelled=False)
+            _show_progress(context, "")
         return {"FINISHED"}
 
 
@@ -442,6 +617,48 @@ class GRIT_OT_add_streaks(_GeoOp, bpy.types.Operator):
         return {"FINISHED"}
 
 
+class GRIT_OT_add_shading_bevel(_GeoOp, bpy.types.Operator):
+    """Add 'Grit Shading Bevel': hard edges look rounded, with an adjustable width, while the shape, the UVs and
+    the silhouette stay as they are. Works in EEVEE and Cycles; the bake writes it into the normal map. Run it
+    again on an object that has it to pick up new UV maps"""
+    bl_idname = "grit.add_shading_bevel"
+    bl_label = "Add Shading Bevel"
+    width: FloatProperty(name="Width", default=0.0, min=0.0, soft_max=1.0, subtype="DISTANCE", unit="LENGTH",
+                         description="Width of the bevel on each face. 0 = 1.5 % of the object's size")
+    strength: FloatProperty(name="Strength", default=1.0, min=0.0, max=1.0, subtype="FACTOR")
+    corner: FloatProperty(name="Corner", default=1.0, min=0.0, max=1.0, subtype="FACTOR",
+                          description="1 = round corners, 0 = mitred corners")
+    flatten: FloatProperty(name="Flatten", default=0.0, min=0.0, max=1.0, subtype="FACTOR",
+                           description="Flat facets with soft bands between them on smooth-shaded surfaces")
+
+    @classmethod
+    def poll(cls, context):
+        if not gg.HAS_SET_NORMAL:
+            cls.poll_message_set("Shading Bevel needs Blender 4.5 or newer")
+            return False
+        return _mesh_obj(context) is not None
+
+    def execute(self, context):
+        objs = [o for o in context.selected_objects if o.type == "MESH"] or [context.active_object]
+        if context.active_object not in objs and context.active_object.type == "MESH":
+            objs.append(context.active_object)
+        for o in objs:
+            had = materials.shading_bevel_modifier(o) is not None
+            kw = {}
+            if not had or self.options.is_repeat or self.properties.is_property_set("width"):
+                kw["Width"] = self.width if self.width > 0.0 else 0.015 * max(max(o.dimensions), 1e-6)
+            for key, prop in (("Strength", "strength"), ("Corner", "corner"), ("Flatten", "flatten")):
+                if not had or self.options.is_repeat or self.properties.is_property_set(prop):
+                    kw[key] = getattr(self, prop)
+            if self.flatten > 0.0 and (not had or self.properties.is_property_set("flatten")):
+                kw["Min Angle"] = math.radians(3.0)             # the facets of a smooth surface meet at small angles
+            materials.add_shading_bevel_modifier(o, **kw)
+            if len(o.data.uv_layers) > 3:
+                self.report({"WARNING"}, f"'{o.name}' has more than three UV maps; only the first three are kept "
+                                         "in place on the bevel faces")
+        return {"FINISHED"}
+
+
 class GRIT_OT_add_erode(_GeoOp, bpy.types.Operator):
     """Add 'Grit Erode Edges': geometric chipping/rounding of sharp edges (hero props; heavy)"""
     bl_idname = "grit.add_erode"
@@ -499,6 +716,44 @@ class GRIT_OT_add_trim_material(bpy.types.Operator):
             else:
                 o.data.materials.append(mat)
         self.report({"INFO"}, f"Grit: {mat.name}")
+        return {"FINISHED"}
+
+
+class GRIT_OT_trim_fit(bpy.types.Operator):
+    """Lay the selected faces onto a strip of a trim sheet: each UV island is turned so that its long side runs
+    along the strip, scaled to the strip's height and moved to its start. Texels stay square; the strip repeats
+    along U. With no faces selected (or in Object Mode) every face is placed"""
+    bl_idname = "grit.trim_fit"
+    bl_label = "Fit to Trim Strip"
+    bl_options = {"REGISTER", "UNDO"}
+    unwrap: BoolProperty(name="Unwrap First", default=False,
+                         description="Unwrap the selected faces before placing them (Edit Mode; cuts at seams)")
+    turn: BoolProperty(name="Turn 90\u00b0", default=False, description="Run the short side along the strip")
+    flip: BoolProperty(name="Flip", default=False, description="Turn the faces upside down on the strip")
+
+    @classmethod
+    def poll(cls, context):
+        o = context.active_object
+        return o is not None and o.type == "MESH"
+
+    def execute(self, context):
+        s = context.scene.grit
+        o = context.active_object
+        v0, v1 = {"WRAP": trim.WRAP_ROW, "CARD": trim.CARD_ROW}.get(s.trim_fit_row, (s.trim_fit_v_min, s.trim_fit_v_max))
+        if v1 - v0 < 1e-4:
+            self.report({"ERROR"}, "Grit: the strip has no height (V Max must be above V Min)")
+            return {"CANCELLED"}
+        if self.unwrap:
+            if o.mode != "EDIT":
+                self.report({"ERROR"}, "Grit: Unwrap First works in Edit Mode, on the selected faces")
+                return {"CANCELLED"}
+            bpy.ops.uv.unwrap(method="ANGLE_BASED", margin=0.0)
+        try:
+            n = uvtools.fit_to_strip(o, v0, v1, aspect=s.trim_fit_aspect, turn=self.turn, flip=self.flip)
+        except RuntimeError as e:
+            self.report({"ERROR"}, f"Grit: {e}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Grit: {n} UV island(s) placed on the strip V {v0:.3f} to {v1:.3f}")
         return {"FINISHED"}
 
 
@@ -917,6 +1172,24 @@ class GRIT_OT_place_decal(_DecalProps, bpy.types.Operator):
         return {"FINISHED"} if emp else {"CANCELLED"}
 
 
+class GRIT_OT_order_modifiers(bpy.types.Operator):
+    """Move Grit's edge modifiers behind every other modifier, 'Smooth by Angle' included. They read the final
+    shape, and the ones that subdivide keep the shading only from there"""
+    bl_idname = "grit.order_modifiers"
+    bl_label = "Fix Modifier Order"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return _mesh_obj(context) is not None
+
+    def execute(self, context):
+        objs = [o for o in context.selected_objects if o.type == "MESH"] or [context.active_object]
+        n = sum(1 for o in objs if materials.order_modifiers(o))
+        self.report({"INFO"}, f"Grit: modifier order fixed on {n} object(s)" if n else "Grit: the order was fine")
+        return {"FINISHED"}
+
+
 class GRIT_OT_vary_per_object(bpy.types.Operator):
     """Make the selected objects look different although they share materials: every weathering layer and
     imperfection map is shifted by the object's own seed. Run it again after duplicating objects (copies inherit
@@ -1189,11 +1462,11 @@ class GRIT_OT_decal_select(bpy.types.Operator):
 
 
 classes = (GRIT_OT_apply_hard_surface, GRIT_OT_add_imperfection, GRIT_OT_add_edge_wear, GRIT_OT_add_panels,
-           GRIT_OT_add_engraving, GRIT_OT_add_edge_attribute, GRIT_OT_add_greebles, GRIT_OT_bake_pbr,
+           GRIT_OT_add_engraving, GRIT_OT_add_edge_attribute, GRIT_OT_add_greebles, GRIT_OT_bake_pbr, GRIT_OT_bake_cancel,
            GRIT_OT_make_seamless, GRIT_OT_rebuild_groups, GRIT_OT_add_weathering, GRIT_OT_add_edge_distance,
-           GRIT_OT_add_streaks, GRIT_OT_add_erode, GRIT_OT_add_panel_cells, GRIT_OT_add_trim_material, GRIT_OT_export_trim,
+           GRIT_OT_add_streaks, GRIT_OT_add_shading_bevel, GRIT_OT_add_erode, GRIT_OT_add_panel_cells, GRIT_OT_add_trim_material, GRIT_OT_export_trim, GRIT_OT_trim_fit,
            GRIT_OT_add_pipe_run, GRIT_OT_game_uv, GRIT_OT_check_uvs,
            GRIT_OT_apply_base_material, GRIT_OT_guess_wear_roles, GRIT_OT_add_decal, GRIT_OT_place_decal,
            GRIT_OT_remove_decal, GRIT_OT_edit_decal, GRIT_OT_import_decals, GRIT_OT_remove_library_decal,
            GRIT_OT_decal_replace, GRIT_OT_decal_duplicate, GRIT_OT_decal_transform, GRIT_OT_decal_order,
-           GRIT_OT_decal_select, GRIT_OT_vary_per_object)
+           GRIT_OT_decal_select, GRIT_OT_vary_per_object, GRIT_OT_order_modifiers)
