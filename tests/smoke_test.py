@@ -869,6 +869,55 @@ def vary_per_object_keeps_bake_exact():
 
 
 @check
+def vary_per_part_varies_parts_only():
+    import numpy as np
+
+    def parted(name, part, x):
+        o = cube(name, loc=(x, 0, 0))
+        if part is not None:
+            a = o.data.attributes.new("qp_region", "INT", "FACE")
+            a.data.foreach_set("value", np.full(len(o.data.polygons), part, np.int32))
+        return o
+    a = parted("A", 3, 0)
+    mat = mod.materials.apply_hard_surface(a, "RUSTED_INDUSTRIAL")
+    b, c, z = parted("B", 8, 5), parted("C", None, 10), parted("Z", 0, 15)
+    for o in (b, c, z):
+        o.data.materials.append(mat)
+
+    def base(o):
+        r = mod.bake.bake_pbr(o, tempfile.mkdtemp(dir=OUT), 64, 1, 2, ("base_color",), pack_orm=False,
+                              uv_mode="EXISTING", fill_gaps=False, report=lambda m: None)
+        return _load_px(r["base_color"])[..., :3]
+    for o in (a, b, c, z):
+        o.select_set(True)
+    bpy.context.view_layer.objects.active = a
+    p = b.data.attributes.new("_PLATE_ID", "INT", "FACE")          # B also comes from another source object
+    p.data.foreach_set("value", np.full(len(b.data.polygons), 2, np.int32))
+    assert OPS().vary_per_object(per_part=True) == {"FINISHED"}
+    assert mod.materials.varies_per_part(a) == ["qp_region", "_PLATE_ID"]
+    for o in (a, b, c, z):
+        o["grit_seed"] = 0.5                                   # one seed for all: only the parts can differ
+    pa, pb, pc, pz = (base(o) for o in (a, b, c, z))
+    assert np.abs(pa - pb).mean() > 0.005, f"parts 3 and 8 must differ ({np.abs(pa - pb).mean()})"
+    assert np.abs(pc - pz).mean() < 0.01, "part 0 must look like a mesh without the attribute"
+    b.data.attributes["qp_region"].data.foreach_set("value", np.full(len(b.data.polygons), 3, np.int32))
+    pb2 = base(b)
+    assert np.abs(pa - pb2).mean() > 0.005, "the same region in another source object must still differ"
+    assert OPS().vary_per_object() == {"FINISHED"}             # per object only again
+    assert mod.materials.varies_per_part(a) == []
+    for o in (a, c):
+        o["grit_seed"] = 0.5
+    assert np.abs(base(a) - pc).mean() < 0.01, "a mesh without the attribute must not change with Per Part"
+    assert mod.materials.part_attributes([c]) == [] and mod.materials.part_attributes([c, a]) == ["qp_region"]
+    assert mod.materials.part_attributes([a, b]) == ["qp_region", "_PLATE_ID"]
+    assert OPS().vary_per_object(per_part=True) == {"FINISHED"} and mod.materials.varies_per_part(a)
+    assert OPS().vary_per_object(enable=False) == {"FINISHED"}
+    assert not mod.materials.varies_per_object(a) and not any(
+        n.get(mod.materials.VARY_TAG) for n in mat.node_tree.nodes), "removing must leave no Vary nodes"
+    assert_links_valid()
+
+
+@check
 def decal_depth_follows_curved_surface():
     import math
     bpy.ops.mesh.primitive_cylinder_add(vertices=48, radius=0.75, depth=2.2)

@@ -1199,6 +1199,22 @@ class GRIT_OT_vary_per_object(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
     enable: BoolProperty(name="Enable", default=True)
     amount: FloatProperty(name="Amount", default=1.0, min=0.0, max=10.0)
+    per_part: BoolProperty(
+        name="Per Part", default=False,
+        description="Also vary each part of a mesh, by face attributes that number the parts: QuadPlate's qp_region "
+                    "and _PLATE_ID (Finalize), rqmesh's rqmesh_part and rqmesh_piece. Part 0 keeps the object's look")
+    part_attribute: StringProperty(
+        name="Part Attribute", default="",
+        description="Face attribute with the part numbers. Empty: those of qp_region, _PLATE_ID, rqmesh_part and "
+                    "rqmesh_piece that a selected mesh has (up to three, combined)")
+
+    @classmethod
+    def description(cls, context, props):
+        if props.per_part:
+            return ("Vary every part of the selected meshes as well as every object: each part number in a face "
+                    "attribute (qp_region, _PLATE_ID, rqmesh_part, rqmesh_piece) shifts the weathering and "
+                    "imperfection maps. For one welded mesh made of panels or parts")
+        return " ".join(cls.__doc__.split())
 
     @classmethod
     def poll(cls, context):
@@ -1208,13 +1224,24 @@ class GRIT_OT_vary_per_object(bpy.types.Operator):
         objs = [o for o in context.selected_objects if o.type == "MESH"] or [context.active_object]
         if context.active_object not in objs:
             objs.append(context.active_object)
+        part = []
+        if self.enable and self.per_part:
+            part = materials.part_attributes(objs, self.part_attribute.strip())
+            if not part:
+                want = self.part_attribute.strip() or ", ".join(materials.PART_ATTRS)
+                self.report({"WARNING"}, f"Grit: no selected mesh has a face attribute {want}; varying per object only")
         n = 0
         for o in objs:
-            n = max(n, materials.vary_per_object(o, self.enable, self.amount))
+            n = max(n, materials.vary_per_object(o, self.enable, self.amount, part))
         if self.enable:
             materials.reseed(objs)
-        self.report({"INFO"}, f"Grit: {n} layer(s) vary on {len(objs)} object(s)" if self.enable
-                    else "Grit: variation removed")
+        if not self.enable:
+            self.report({"INFO"}, "Grit: variation removed")
+        elif part:
+            self.report({"INFO"}, f"Grit: {n} layer(s) vary on {len(objs)} object(s) and per part by "
+                                  + ", ".join(f"'{nm}'" for nm in part))
+        elif not self.per_part:
+            self.report({"INFO"}, f"Grit: {n} layer(s) vary on {len(objs)} object(s)")
         return {"FINISHED"}
 
 

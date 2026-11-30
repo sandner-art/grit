@@ -112,7 +112,7 @@ git push origin --delete v0.9.0
 |---|---|
 | Grit | 9 one-click presets: sci-fi hull, white armor, rusted industrial, engraved fantasy metal, rusted hulk, desert scavenger, exhaust/heat, chemical tank, ancient stone. "Apply to All Materials" keeps each material and wears it by role (paint, metal, rubber, other) |
 | Base Materials | Layered paint, anodized titanium, carbon fibre, brushed metal, worn rubber, ceramic tiles, gold leaf, emissive rune inlay |
-| Layers | Edge wear and grime, imperfection maps, sci-fi panel lines, fantasy engraving, 18 weathering layers, **Vary per Object** |
+| Layers | Edge wear and grime, imperfection maps, sci-fi panel lines, fantasy engraving, 18 weathering layers, **Vary per Object** and **per Part** |
 | Decals | A library of decals with thumbnails, your own images, live settings, wear and tear on the decal itself, and tools to flip, turn, snap, duplicate, replace and reorder |
 | Geometry | Edge Distance (edge and cavity masks that also work in EEVEE), Gravity Streaks, Erode Edges, Panel Cells, Greebles |
 | Trims & Pipes | Generated pipe, cable and conduit trim sheets, clean or with wear, dirt and rust; Pipe Run along a curve on a surface |
@@ -275,6 +275,21 @@ looked like, and the strip simply repeats along U. **Strip** picks the lower or 
 **Custom** with V Min and V Max for any strip of any sheet. **Unwrap + Fit** unwraps the selection first (Edit
 Mode). In the redo panel, **Turn 90°** runs the short side along the strip and **Flip** turns it upside down.
 
+### Varying objects and parts
+
+**Vary per Object** gives every selected object its own seed, so objects that share a material get their rust,
+grime and imperfection maps in different places. **Per Part** does the same for the parts of one mesh, such as a
+welded hull or a joined set of panels. It reads a face attribute that numbers the parts, and uses the first of these
+that a selected mesh has:
+- `qp_region`: [QuadPlate](https://github.com/sandner-art/quadplate) Panel Lines regions (one per plate);
+- `_PLATE_ID`: QuadPlate's Finalize / Export Prep;
+- `rqmesh_part`: [RQMesh](https://github.com/sandner-art/rqmesh-blender) Rig Hard Surface;
+- `rqmesh_piece`: RQMesh UVs from Structure.
+
+Set **Part Attribute** in the redo panel to use another one. Part 0, and every mesh without the attribute, keeps the
+object's own look, so other objects with the same material do not change. The variation is in the material, so
+bakes and game-ready copies have it too.
+
 ### More texture maps
 
 **Break Repetition** (Apply Hard-Surface Material and Add Imperfection Layer, on by default) mixes in a second
@@ -329,6 +344,8 @@ pixels with what the feature should produce. 42 checks pass on:
 |---|---|
 | 4.5.17 LTS | `bpy` 4.5.17 from PyPI, Python 3.11, Linux |
 | 5.2.5 LTS | `bpy` 5.2.5 from PyPI, Python 3.13, Linux |
+
+With Vary per Part (unreleased) there are 43 checks; they passed on `bpy` 4.5.16 and 5.2.4.
 
 ```sh
 blender -b --factory-startup --python tests/smoke_test.py

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Vary per Part** (Layers > Per Part, or Vary per Object with Per Part on): every part of one mesh gets its own
+  shift of the weathering layers and box-projected imperfection maps, from a face attribute that numbers the parts:
+  `qp_region` (QuadPlate), `_PLATE_ID` (QuadPlate's Finalize), `rqmesh_part` or `rqmesh_piece` (RQMesh), or any
+  attribute named in **Part Attribute**. Part 0 and meshes without the attribute keep the object's look.
+  `materials.vary_per_object(..., part_attr=)`, `materials.part_attribute()`, `materials.varies_per_part()`.
+
 ## 0.9.0
 
 ### Added

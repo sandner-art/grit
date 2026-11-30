@@ -57,6 +57,8 @@ def draw_layers(layout, context):
     s = context.scene.grit
     row = layout.row(align=True)
     row.operator("grit.vary_per_object", icon="MOD_ARRAY").enable = True
+    op = row.operator("grit.vary_per_object", text="Per Part", icon="FACESEL")
+    op.enable, op.per_part = True, True
     row.operator("grit.vary_per_object", text="", icon="X").enable = False
     box = layout.box()
     box.label(text="Weathering / Rust / Erosion", icon="BRUSH_DATA")

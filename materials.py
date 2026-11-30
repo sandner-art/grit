@@ -739,6 +739,23 @@ def apply_to_all_materials(obj, preset="SCIFI_HULL", imperf_path=None, imperf_sc
 # ---------------------------------------------------------------------------------------------
 VARY_TAG = "grit_vary"
 SEED_PROP = "grit_seed"       # object custom property, 0..1; read in the material by an Attribute node
+# face attributes that number the parts of one mesh: QuadPlate's Panel Lines regions (not qp_part, which is the
+# role of a face: top, rim, bottom), QuadPlate's Finalize / Export Prep (one number per source object), and rqmesh
+# (Rig Hard Surface parts, UVs from Structure pieces). Up to three that a mesh has are combined.
+PART_ATTRS = ("qp_region", "_PLATE_ID", "rqmesh_part", "rqmesh_piece")
+
+
+def part_attributes(objs, name=""):
+    """The face attributes that number the parts of these meshes: [name] when given and present, else those of
+    PART_ATTRS that one of them has (at most three, in that order). [] when there is none."""
+    found = []
+    for nm in ([name] if name else PART_ATTRS):
+        for o in objs:
+            a = o.data.attributes.get(nm) if o.type == "MESH" else None
+            if a is not None and a.domain == "FACE" and a.data_type in ("INT", "INT8", "FLOAT", "BOOLEAN"):
+                found.append(nm)
+                break
+    return found[:3]
 
 
 def reseed(objs):
@@ -753,12 +770,16 @@ def reseed(objs):
         o[SEED_PROP] = v
 
 
-def vary_per_object(obj, enable=True, amount=1.0):
+def vary_per_object(obj, enable=True, amount=1.0, part_attr=None):
     """Make objects that share a material look different: the object's 'grit_seed' custom property shifts the Seed
     of every weathering layer and the position of every box-projected imperfection map. Without it, every
     duplicate carries the identical rust patch in the identical place. The seed is a stored property (not Object
     Info > Random), so a bake of the object's copy shows exactly what the viewport shows, and renaming the object
-    changes nothing. enable=False removes the nodes again. Returns the number of layers that now vary."""
+    changes nothing. enable=False removes the nodes again. Returns the number of layers that now vary.
+    part_attr: also vary each part of the mesh, by the face attribute of that name, or by up to three combined
+    (see PART_ATTRS): every combination of part numbers adds its own random shift. Part 0 (all of them 0), and
+    every face of a mesh without the attributes, keeps the object's look, so other objects that share the material
+    are not changed."""
     from . import weathering
     count = 0
     mats = []
@@ -780,6 +801,40 @@ def vary_per_object(obj, enable=True, amount=1.0):
         x, y = (bsdf.location[0] - 2400, bsdf.location[1] + 600) if bsdf else (-2400, 600)
         info.location = (x, y)
         rnd = info.outputs["Fac"]
+        made = [info]
+        names = [part_attr] if isinstance(part_attr, str) else list(part_attr or ())
+        if names:
+            # white noise of the part numbers, minus that of all zeros: a missing attribute reads 0, so a mesh
+            # without them, and part 0, keep the object's look
+            xyz, zero = nt.nodes.new("ShaderNodeCombineXYZ"), nt.nodes.new("ShaderNodeCombineXYZ")
+            made += [xyz, zero]
+            for k, nm in enumerate(names[:3]):
+                pa = nt.nodes.new("ShaderNodeAttribute")
+                pa.attribute_type = "GEOMETRY"
+                pa.attribute_name = nm
+                pa.label = f"Grit Vary per Part ({nm})"
+                pa.location = (x, y - 200 - 160 * k)
+                nt.links.new(pa.outputs["Fac"], xyz.inputs[k])
+                made.append(pa)
+            w1, w0 = nt.nodes.new("ShaderNodeTexWhiteNoise"), nt.nodes.new("ShaderNodeTexWhiteNoise")
+            for w, v in ((w1, xyz), (w0, zero)):
+                w.noise_dimensions = "3D"
+                nt.links.new(v.outputs[0], w.inputs["Vector"])      # linked: an unlinked Vector reads Generated
+            d = nt.nodes.new("ShaderNodeMath")
+            d.operation = "SUBTRACT"
+            nt.links.new(sock(w1.outputs, "Value"), d.inputs[0])
+            nt.links.new(sock(w0.outputs, "Value"), d.inputs[1])
+            add = nt.nodes.new("ShaderNodeMath")
+            add.operation = "ADD"
+            nt.links.new(rnd, add.inputs[0])
+            nt.links.new(d.outputs[0], add.inputs[1])
+            made += [w1, w0, d, add]
+            for k, n in enumerate((xyz, zero, w1, w0, d, add)):
+                n.location = (x + 200 * (k // 2 + 1), y - 220 * (k % 2) - 200)
+                n.hide = True
+            for n in made:
+                n[VARY_TAG] = 1
+            rnd = add.outputs[0]
         for n in list(nt.nodes):
             if (n.bl_idname == "ShaderNodeGroup" and n.node_tree and n.node_tree.name.startswith(weathering.PREFIX)
                     and "Seed" in n.inputs and not n.inputs["Seed"].is_linked):
@@ -807,8 +862,20 @@ def vary_per_object(obj, enable=True, amount=1.0):
                 nt.links.new(v.outputs[0], n.inputs["Location"])
                 count += 1
         if not count:
-            nt.nodes.remove(info)
+            for n in made:
+                nt.nodes.remove(n)
     return count
+
+
+def varies_per_part(obj):
+    """The part attributes the object's materials vary by ([] when none)."""
+    for s in obj.material_slots:
+        if s.material and s.material.node_tree:
+            names = [n.attribute_name for n in s.material.node_tree.nodes
+                     if n.get(VARY_TAG) and n.bl_idname == "ShaderNodeAttribute" and n.attribute_type == "GEOMETRY"]
+            if names:
+                return sorted(names, key=lambda nm: PART_ATTRS.index(nm) if nm in PART_ATTRS else len(PART_ATTRS))
+    return []
 
 
 def varies_per_object(obj):
